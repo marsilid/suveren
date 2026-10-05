@@ -65,10 +65,25 @@
   th, td { text-align: left; vertical-align: top; padding: 7px 10px; border-bottom: 1px solid var(--border); }
   th { color: var(--muted); font-weight: 500; }
   td { word-break: break-word; }
+  span.evidence { color: var(--muted); font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+  section.card th { width: 210px; }
   td.evidence { color: var(--muted); font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; }
   tr.group td { background: var(--code-bg); font-weight: 600; }
   .table-wrap { overflow-x: auto; padding: 0; }
   .empty { color: var(--muted); font-style: italic; }
+  .check { display: grid; grid-template-columns: 28px 1fr; gap: 4px 12px; padding: 14px 16px; border-bottom: 1px solid var(--border); }
+  .check:last-child { border-bottom: 0; }
+  .check .icon { width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center;
+    font-weight: 800; font-size: 13px; background: currentColor; }
+  .check .icon span { color: var(--bg); }
+  .check h3 { margin: 1px 0 0; font-size: 15px; }
+  .check p { margin: 4px 0 0; grid-column: 2; }
+  .check .fix { color: var(--muted); }
+  .check .fix::before { content: "Что делать: "; font-weight: 600; color: var(--text); }
+  .check .st-ok { color: var(--grade-a); } .check .st-warn { color: var(--medium); }
+  .check .st-fail { color: var(--grade-f); } .check .st-unknown { color: var(--info); }
+  .checks { padding: 0; }
+  a { color: var(--accent); }
   footer { margin-top: 48px; color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--border); padding-top: 16px; }
   @media (max-width: 560px) {
     .summary { grid-template-columns: 1fr; justify-items: start; }
@@ -82,7 +97,7 @@
   <header class="top">
     <span class="brand">Suveren</span>
     <span class="meta">
-      05.10.2026 21:12 UTC · 2.6 с
+      05.10.2026 21:33 UTC · 2.6 с
     </span>
   </header>
   <h1>example.com</h1>
@@ -139,6 +154,7 @@
     <p class="fix">Держать основной или резервный домен в зоне .ru или .рф.</p>
   </article>
 
+
   <h2>Все найденные сервисы</h2>
   <div class="card table-wrap">
     <table>
@@ -193,8 +209,8 @@
   </div>
 
   <footer>
-    Отчёт создан Suveren v0.1.0. Проверка пассивная: публичные DNS-записи, WHOIS,
-    SSL-сертификат и код главной страницы. Страна сервиса — юрисдикция компании-владельца.
+    Отчёт создан Suveren v1.0.0. Проверка пассивная: публичные DNS-записи, WHOIS,
+    SSL-сертификат, код главной страницы и открытые реестры. Страна сервиса — юрисдикция компании-владельца.
     Оценка помогает расставить приоритеты и не является юридическим заключением.
   </footer>
 </div>
