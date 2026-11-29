@@ -50,6 +50,8 @@ def user_agent(version: str) -> str:
     if not major.isdigit():
         return USER_AGENT
     return USER_AGENT.replace("Chrome/130.0.0.0", f"Chrome/{major}.0.0.0")
+
+
 SETTLE_MS = 8000
 EXTRA_SETTLE_MS = 4000
 SCROLL_SETTLE_MS = 2500

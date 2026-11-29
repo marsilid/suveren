@@ -1,5 +1,3 @@
-
-
 def test_user_agent_follows_the_running_browser():
     from suveren.render import USER_AGENT, user_agent
 

@@ -263,9 +263,7 @@ def test_a_live_hostile_site_cannot_redirect_into_the_network(monkeypatch, locat
     network, and the next hop is refused before a connection is opened."""
     real_is_public = net.is_public
     # The hostile site itself listens on 127.0.0.1; only that address counts as public.
-    monkeypatch.setattr(
-        net, "is_public", lambda ip: str(ip) == "127.0.0.1" or real_is_public(ip)
-    )
+    monkeypatch.setattr(net, "is_public", lambda ip: str(ip) == "127.0.0.1" or real_is_public(ip))
     real_getaddrinfo = asyncio.BaseEventLoop.getaddrinfo
 
     async def getaddrinfo(self, host, port, **kw):
