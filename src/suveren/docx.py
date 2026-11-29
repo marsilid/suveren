@@ -13,7 +13,7 @@ from pathlib import Path
 from xml.sax.saxutils import escape
 
 from suveren.advice import grade_label, overall_score, priorities
-from suveren.fines import rub
+from suveren.fines import MODEL_NOTES, rub
 from suveren.models import Report
 from suveren.utils import clean_text
 
@@ -80,7 +80,13 @@ def document_xml(report: Report) -> str:
     if fines:
         body.append(_p(_run("Штрафы", bold=True, size=28)))
         total = f"до {rub(fines.total('legal'))}" if fines.counted else "безусловных нет"
-        body.append(_p(_run(f"Для юрлица: {total}; условных: {len(fines.listed)}.")))
+        small = (
+            f"; для малого и среднего бизнеса до {rub(fines.total('small_business'))}"
+            if fines.counted
+            else ""
+        )
+        body.append(_p(_run(f"Для юрлица: {total}{small}; условных: {len(fines.listed)}.")))
+        body += [_p(_run(note)) for note in MODEL_NOTES]
     for group, checks in report.check_groups:
         body.append(_p(_run(group, bold=True, size=28)))
         rows = []

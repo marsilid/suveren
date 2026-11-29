@@ -167,6 +167,8 @@
    "properties": {
     "total_max_legal_entity": {"type": "integer", "minimum": 0},
     "total_max_sole_trader": {"type": "integer", "minimum": 0},
+    "total_max_small_business": {"type": "integer", "minimum": 0, "description": "С 1.11. Сумма для малого и среднего бизнеса (ст. 4.1.2 КоАП)."},
+    "model_notes": {"type": "array", "items": {"type": "string"}, "description": "С 1.11. Чего оценка не учитывает: ст. 4.1.1, 4.1.2, 2.9 КоАП, давность."},
     "disclaimer": {"type": "string"},
     "checked": {"type": "string", "description": "Дата сверки сумм с КоАП."},
     "items": {
@@ -184,6 +186,7 @@
        "legal_entity": {"$ref": "#/$defs/range"},
        "official": {"$ref": "#/$defs/range"},
        "sole_trader": {"$ref": "#/$defs/range"},
+       "small_business": {"$ref": "#/$defs/range"},
        "citizen": {"$ref": "#/$defs/range"},
        "repeat_legal_entity": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/range"}]}
       }

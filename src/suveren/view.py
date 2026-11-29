@@ -167,6 +167,7 @@ def fines_line(fines: FineEstimate) -> Text:
     text = Text("₽  ", style=f"bold {FAIL}" if fines.counted else DIM)
     if fines.counted:
         text.append(f"Потенциальные штрафы: до {rub(fines.total('legal'))} для юрлица", "bold")
+        text.append(f", до {rub(fines.total('small_business'))} для малого бизнеса", DIM)
         text.append(f" (статей: {len(fines.counted)}", DIM)
         if fines.listed:
             text.append(f"; ещё {len(fines.listed)} условных, не в сумме", DIM)
