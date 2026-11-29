@@ -40,6 +40,16 @@ USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
 )
+
+
+def user_agent(version: str) -> str:
+    """A desktop Chrome User-Agent with the running browser's major version (Edge and
+    Chrome share it), in Chrome's reduced form "131.0.0.0". A fixed "Chrome/130" next to
+    a newer engine is itself a bot sign for some walls (external review, 30.11)."""
+    major = version.split(".", 1)[0]
+    if not major.isdigit():
+        return USER_AGENT
+    return USER_AGENT.replace("Chrome/130.0.0.0", f"Chrome/{major}.0.0.0")
 SETTLE_MS = 8000
 EXTRA_SETTLE_MS = 4000
 SCROLL_SETTLE_MS = 2500
@@ -578,7 +588,7 @@ class BrowserSession:
 
     async def _new_context(self) -> Any:
         context = await self._browser.new_context(
-            user_agent=USER_AGENT,
+            user_agent=user_agent(getattr(self._browser, "version", "") or ""),
             locale="ru-RU",
             viewport={"width": 1366, "height": 900},
             ignore_https_errors=True,
