@@ -254,3 +254,15 @@ def test_an_unlisted_ru_registrar_handle_is_russian():
     assert registrar("MASTERHOST-RU").country == "RU"
     assert registrar("FLEXBE-RU").country == "RU"
     assert registrar("Register SPA").country is None  # unknown stays unknown
+
+
+def test_qrator_server_header_makes_an_unknown_network_a_cdn():
+    """rbc.ru, 30.11: Team Cymru did not answer, DB-IP said Czechia, and the report said
+    "the site is abroad" for a Qrator anycast address."""
+    facts = make_facts(web=[NetInfo("192.0.2.46")], headers={"server": "QRATOR"})
+    deps = analyze(facts).dependencies
+    dep = next(d for d in deps if d.evidence.startswith("IP"))
+    assert (dep.category, dep.service) == (Category.CDN, "Qrator")
+    assert "server: QRATOR" in dep.evidence
+    plain = analyze(make_facts(web=[NetInfo("192.0.2.46")], headers={"server": "nginx"}))
+    assert any(d.category is Category.HOSTING for d in plain.dependencies)

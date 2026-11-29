@@ -687,6 +687,33 @@ def _transfer_checks(seen: _Seen) -> list[Check]:
     return checks
 
 
+_STORAGE_LAW = (
+    "при сборе данных граждан РФ записывать и хранить их в базах за рубежом нельзя "
+    "(152-ФЗ, ст. 18 ч. 5 в ред. от 01.07.2025). Исключения — случаи ст. 6 ч. 1 п. 2, 3, 4, "
+    "8: обработка по международному договору или закону (например, бронирование билетов на "
+    "международные рейсы), правосудие, госуслуги, работа журналистов и СМИ."
+)
+
+
+def _storage_advice(*, sure: bool, forms: bool) -> str:
+    """Advice of SUV-PD-007. A move is advised outright only when forms send data to a
+    server known to be abroad; a page without forms or a doubtful place gets the
+    condition said first (external review, 30.11: a static documentation page was told
+    to move "the site and the database")."""
+    if sure:
+        return f"Перенесите сайт и базу данных к российскому провайдеру: {_STORAGE_LAW}"
+    if not forms:
+        return (
+            "Форм сбора данных на проверенных страницах нет. Если сайт всё же собирает "
+            "персональные данные (личный кабинет, заказы, формы на других страницах), "
+            f"база с ними должна быть в России: {_STORAGE_LAW}"
+        )
+    return (
+        "Уточните у хостинга, где стоит сервер; если за рубежом, перенесите сайт и базу "
+        f"данных к российскому провайдеру: {_STORAGE_LAW}"
+    )
+
+
 def _storage_checks(data: ComplianceInput, seen: _Seen) -> list[Check]:
     """Where the site's server, and so its database, stands."""
     checks: list[Check] = []
@@ -711,7 +738,9 @@ def _storage_checks(data: ComplianceInput, seen: _Seen) -> list[Check]:
         where = ", ".join(_place(d) for d in hosting if d.stored_abroad)
         # Only the geolocation database says "abroad" while the network is Russian: the
         # sources disagree, and the gravest finding of the section needs more than that.
-        disputed = all(d.place_disputed for d in hosting if d.stored_abroad)
+        abroad = [d for d in hosting if d.stored_abroad]
+        disputed = all(d.place_disputed or d.place_unconfirmed for d in abroad)
+        unconfirmed = any(d.place_unconfirmed for d in abroad)
         # FAIL needs the data to land on that server: a form posting to the site itself.
         # A form sent elsewhere (a Russian CRM, a form service) keeps its base there.
         here = [f for f in forms if _posts_to_site(f.action, data.final_url)]
@@ -729,7 +758,17 @@ def _storage_checks(data: ComplianceInput, seen: _Seen) -> list[Check]:
             )
         else:
             about = ""
-        if disputed:
+        if disputed and unconfirmed:
+            head = (
+                f"Сервер за рубежом только по базе расположения серверов (DB-IP): {where}. "
+                "Владельца сети определить не удалось, а на адресах CDN и защиты от DDoS "
+                "такие базы называют страну узла, а не сервера с данными. Уточните у "
+                "хостинга, в какой стране стоит сервер."
+            )
+            about = about.replace("база с персональными данными находится за рубежом", (
+                "и сервер действительно за рубежом, база с персональными данными там же"
+            ))  # fmt: skip
+        elif disputed:
             head = (
                 f"Источники расходятся: {where}. Сеть принадлежит российской компании, а "
                 "база расположения серверов (DB-IP) ставит сервер за рубежом; на облачных "
@@ -748,12 +787,7 @@ def _storage_checks(data: ComplianceInput, seen: _Seen) -> list[Check]:
                 "Хранение данных в России",
                 Status.FAIL if here and not disputed else Status.WARN,
                 head + about + by_owner,
-                "Перенесите сайт и базу данных к российскому провайдеру: при сборе данных "
-                "граждан РФ записывать и хранить их в базах за рубежом нельзя (152-ФЗ, ст. 18 "
-                "ч. 5 в ред. от 01.07.2025). Исключения — случаи ст. 6 ч. 1 п. 2, 3, 4, 8: "
-                "обработка по международному договору или закону (например, бронирование "
-                "билетов на международные рейсы), правосудие, госуслуги, работа журналистов "
-                "и СМИ.",
+                _storage_advice(sure=bool(here) and not disputed, forms=bool(forms)),
                 evidence=places,
             )
         )

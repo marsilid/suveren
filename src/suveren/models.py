@@ -288,6 +288,12 @@ class Dependency:
         )
 
     @property
+    def place_unconfirmed(self) -> bool:
+        """Only the geolocation database places the server abroad: the network's owner
+        is unknown (Team Cymru did not answer), so nothing backs the database up."""
+        return bool(self.located and not self.country and self.located.upper() != "RU")
+
+    @property
     def stored_abroad(self) -> bool | None:
         """Is the server outside Russia: by its physical place when known, else by the
         network owner (152-ФЗ, ст. 18 ч. 5 is about where the data is)."""

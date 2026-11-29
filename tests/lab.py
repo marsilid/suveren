@@ -1098,6 +1098,29 @@ CASES: list[Case] = [
         located="DE",
         files=site_files(),
     ),
+    # The network's owner is unknown (Team Cymru did not answer) and only the database
+    # says "abroad": the same single weak source, so a warning, not a failure (external
+    # review, 30.11: rbc.ru and foxford.ru behind Qrator came out "abroad, Czechia").
+    Case(
+        "lab-hosting-unknown-owner-abroad",
+        "владелец сети неизвестен, а база расположения ставит сервер с формой в Чехию",
+        {"SUV-PD-007": "warn"},
+        html=page(FORM_OK),
+        hosting=("", ""),
+        located="CZ",
+        files=site_files(),
+    ),
+    Case(
+        "lab-qrator-header-unknown-owner",
+        "владелец сети неизвестен, но ответ пришёл через Qrator (заголовок Server): это "
+        "узел защиты от DDoS, а не сервер с данными",
+        {"SUV-PD-007": "unknown"},
+        html=page(FORM_OK),
+        headers={**GOOD_HEADERS, "server": "QRATOR"},
+        hosting=("", ""),
+        located="CZ",
+        files=site_files(),
+    ),
     Case(
         "lab-hosting-foreign-network-in-russia",
         "сеть иностранной компании, но сервер стоит в России",
