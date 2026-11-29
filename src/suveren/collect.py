@@ -348,6 +348,8 @@ class Collector:
         self.tls_intercepted = ""
         # The home page came packed in an encoding we cannot unpack ("br"): no HTML.
         self.packed = ""
+        # Set-Cookie lines of the redirect hops before the home page (bare name to www.).
+        self.hop_cookies: list[str] = []
 
     async def net_info(self, ip: str) -> NetInfo:
         if ip not in self._net_cache:
@@ -472,6 +474,7 @@ class Collector:
                 self.https_unanswered = describe(last_error)
             if PACKED_HEADER in resp.headers:
                 self.packed = resp.headers[PACKED_HEADER]
+            self.hop_cookies = [v for r in resp.history for v in r.headers.get_list("set-cookie")]
             return str(resp.url), resp.status_code, resp.text[:MAX_HTML_CHARS], resp.headers
         if last_error is not None:
             note_unreachable(last_error)
@@ -821,7 +824,7 @@ async def collect(
         elif key == "homepage":
             facts.final_url, facts.page_status, facts.html, headers = value
             facts.headers = {k.lower(): v for k, v in headers.items()}
-            facts.set_cookies = headers.get_list("set-cookie")
+            facts.set_cookies = c.hop_cookies + headers.get_list("set-cookie")
             facts.http_problem = bot_wall(facts.page_status, facts.html)
             facts.https_unanswered = c.https_unanswered
             if c.packed:

@@ -960,12 +960,8 @@ def redirect_check(w: WebFacts) -> Check | None:
             f"По http:// сайт не отдаётся ({what}): открытого текста нет. Посетитель, "
             "набравший адрес без https://, увидит ошибку; перенаправление удобнее.",
         )
-    return Check(
-        GROUP_WEB,
-        title,
-        Status.UNKNOWN,
-        f"Не проверено: http:// не ответил вовремя.{note}",
-    )
+    why = w.plain_http_note or "http:// не ответил вовремя"
+    return Check(GROUP_WEB, title, Status.UNKNOWN, f"Не проверено: {why}.")
 
 
 PLAIN_HOPS = 5
@@ -979,8 +975,13 @@ async def probe_plain_http(client: httpx.AsyncClient, host: str) -> tuple[str | 
             resp = await client.get(url, follow_redirects=False)
         except (httpx.TimeoutException, *TIMEOUTS):
             return None, ""
-        except httpx.HTTPError:
+        except httpx.ConnectError:
             return "closed", ""
+        except httpx.HTTPError:
+            # The port answered and then broke off (gosuslugi.ru: a 307 to an anti-bot
+            # path, then the connection dropped): not a closed port, and what a visitor
+            # finally gets is unknown (external review, 30.11).
+            return None, "соединение по HTTP оборвалось, что получит посетитель, не видно"
         if resp.is_redirect:
             target = urljoin(url, resp.headers.get("location", ""))
             if target.lower().startswith("https://"):
@@ -1011,9 +1012,17 @@ def cookies_check(w: WebFacts) -> Check | None:
         if flags and (c.session_like or c.same_site == "none"):
             problems.append(f"{c.name}: нет {', '.join(dict.fromkeys(flags))}")
     if not problems:
-        return Check(
-            GROUP_WEB, title, Status.OK, f"Проверено cookies: {len(w.cookies)}, замечаний нет."
-        )
+        # Cookies that are neither a login nor SameSite=None may lack Secure without
+        # harm; the evidence lists them, so the text says so instead of "no remarks"
+        # next to "Secure: нет" (invitro.ru, external review, 30.11).
+        plain = [c.name for c in w.cookies if w.https and not c.secure and not c.deleted]
+        details = f"Проверено cookies: {len(w.cookies)}. Сессионных без защитных флагов нет."
+        if plain:
+            details += (
+                f" Без флага Secure: {_list(plain, 5)}. По названию это не вход и не сессия, "
+                "поэтому риск невелик, но Secure не помешает и им."
+            )
+        return Check(GROUP_WEB, title, Status.OK, details)
     return Check(
         GROUP_WEB,
         title,
@@ -1359,7 +1368,10 @@ async def run_web_checks(
         headers = {k: v for k, v in facts.browser_headers.items() if k != "set-cookie"}
         set_cookies = facts.browser_headers.get("set-cookie", "").split("\n")
         http_problem = None
-    cookies = [c for c in (parse_set_cookie(line) for line in set_cookies if line) if c]
+    parsed = [c for c in (parse_set_cookie(line) for line in set_cookies if line) if c]
+    # Redirect hops set cookies too (invitro.ru sets its session on the hop to www.); a
+    # name set twice keeps its last flags, as the browser does.
+    cookies = list({c.name: c for c in parsed}.values())
     w = WebFacts(facts.domain, https, headers, resources, csp_meta, cookies, None)
     w.page_problem, w.http_problem = facts.page_problem, http_problem
     final_host = urlsplit(facts.final_url or "").hostname or ""

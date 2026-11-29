@@ -202,6 +202,14 @@ def test_cookie_flags():
     assert websec.cookies_check(web()) is None
 
 
+def test_ok_cookies_without_secure_are_named_not_hidden():
+    """invitro.ru, 30.11: "замечаний нет" stood next to evidence "Secure: нет"."""
+    tracker = parse_set_cookie("__ddg8_=1; Path=/")
+    check = websec.cookies_check(web(cookies=[tracker]))
+    assert check.status is Status.OK
+    assert "замечаний нет" not in check.details and "__ddg8_" in check.details
+
+
 @pytest.mark.parametrize(
     "line",
     [
@@ -818,6 +826,23 @@ def test_probe_plain_http_follows_redirects_by_hand():
 
     assert run(refuse) == ("closed", "")
     assert run(slow) == (None, "")
+
+    def drop_after_hop(request):
+        # gosuslugi.ru, 30.11: port 80 answers 307 to an anti-bot path, then drops.
+        if request.url.path == "/":
+            return httpx.Response(307, headers={"location": "/DDoS01/x/"})
+        raise httpx.ReadError("dropped", request=request)
+
+    state, note = run(drop_after_hop)
+    assert state is None and "оборвалось" in note
+
+
+def test_a_dropped_plain_http_connection_is_not_a_closed_port():
+    w = web()
+    w.plain_http, w.plain_http_note = None, "соединение по HTTP оборвалось"
+    check = websec.redirect_check(w)
+    assert check.status is Status.UNKNOWN
+    assert "оборвалось" in check.details and "вовремя" not in check.details
 
 
 def test_permissions_policy_check():
