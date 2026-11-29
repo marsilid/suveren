@@ -12,7 +12,7 @@ import re
 
 REPO = "https://github.com/marsilid/suveren/blob/main/"
 _UP = re.compile(r"\]\(\.\./")
-_NOTES = re.compile(r"\]\((accuracy-sample|standards-review|roadmap)\.md")
+_NOTES = re.compile(r"\]\((accuracy-sample|standards-review)\.md")
 
 
 def on_page_markdown(markdown: str, **_: object) -> str:

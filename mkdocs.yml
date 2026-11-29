@@ -12,7 +12,6 @@ docs_dir: docs
 exclude_docs: |
   accuracy-sample.md
   standards-review.md
-  roadmap.md
 
 hooks:
   - tools/mkdocs_hooks.py
