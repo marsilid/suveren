@@ -42,6 +42,28 @@ def test_tunnel_to_internal_address_is_refused(target):
     assert asyncio.run(go()).startswith(b"HTTP/1.1 403")
 
 
+@pytest.mark.parametrize(
+    "head", [b"GARBAGE\r\n\r\n", b"CONNECT example.ru:http HTTP/1.1\r\n\r\n", b"CONNECT x\r\n\r\n"]
+)
+def test_a_broken_request_closes_the_connection_quietly(head):
+    """A line without three parts or a port that is not a number raised ValueError out of
+    the connection handler (external review, 30.11): the proxy must just close it."""
+    errors: list[dict] = []
+
+    async def go():
+        loop = asyncio.get_running_loop()
+        loop.set_exception_handler(lambda _loop, ctx: errors.append(ctx))
+        async with EgressProxy(timeout=5) as proxy:
+            answer = await _ask(proxy.url, head)
+            # The proxy still serves the next connection.
+            refused = await _ask(proxy.url, b"CONNECT 127.0.0.1:80 HTTP/1.1\r\n\r\n")
+        return answer, refused
+
+    answer, refused = asyncio.run(go())
+    assert answer == b"" and refused.startswith(b"HTTP/1.1 403")
+    assert not errors
+
+
 def test_name_that_turns_internal_is_refused(monkeypatch):
     """DNS rebinding: the proxy resolves the name itself, at connection time."""
 

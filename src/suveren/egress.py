@@ -53,6 +53,10 @@ class EgressProxy:
             await self._handle(reader, writer)
         except (OSError, TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
             pass
+        except (ValueError, UnicodeError):
+            # A request line without three parts or a port that is not a number: not a
+            # request this proxy serves; the connection is closed, nothing is logged.
+            pass
         finally:
             if task is not None:
                 self._tasks.discard(task)
