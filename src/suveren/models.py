@@ -288,6 +288,12 @@ class Dependency:
         )
 
     @property
+    def place_unconfirmed(self) -> bool:
+        """Only the geolocation database places the server abroad: the network's owner
+        is unknown (Team Cymru did not answer), so nothing backs the database up."""
+        return bool(self.located and not self.country and self.located.upper() != "RU")
+
+    @property
     def stored_abroad(self) -> bool | None:
         """Is the server outside Russia: by its physical place when known, else by the
         network owner (152-ФЗ, ст. 18 ч. 5 is about where the data is)."""
@@ -338,8 +344,9 @@ UNSEEN_CAP = 89
 # 1.1: plugin checks; 1.2: "history" (scan --since); 1.3: "overall_incomplete";
 # 1.4: "evidence" of each check; 1.5: facts.page_unseen; 1.6: history uneven runs;
 # 1.7: facts.dns_unanswered; 1.8: "plugins"; 1.9: "accepted" of each check;
-# 1.10: "located" of each dependency.
-SCHEMA_VERSION = "1.10"
+# 1.10: "located" of each dependency; 1.11: fines for small and medium business and the
+# notes of the fine model.
+SCHEMA_VERSION = "1.11"
 
 GRADE_THRESHOLDS = (("A", 90), ("B", 75), ("C", 60), ("D", 40))
 

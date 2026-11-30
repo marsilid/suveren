@@ -18,7 +18,7 @@ foreign dependencies · personal-data law (152-FZ) · blocking · mail spoofing 
 
 </div>
 
-Give it a website and in under a minute you get a report: what on the site depends on foreign
+Give it a website and in a minute or two you get a report: what on the site depends on foreign
 services, which legal requirements are broken and what fine that can mean, whether mail can be
 forged in the company's name, and what to fix first. Every finding comes with its evidence: a DNS
 record, a response header, a quote from the privacy policy, a script address. The report helps
@@ -125,7 +125,7 @@ saved as PDF or Word, as a one-page summary for management, or under your studio
 ## Main commands
 
 ```bash
-suveren scan site.ru                    # regular audit, about 20 seconds
+suveren scan site.ru                    # regular audit, usually a minute or two
 suveren scan site.ru --profile deep     # deep: browser, up to 12 pages, service cut-off
 suveren scan site.ru --pdf report.pdf   # plus PDF; --docx for Word, --summary for management
 suveren company 7700990010              # a company by INN, OGRN or website

@@ -125,6 +125,11 @@ class SystemResolver(DnsResolver):
             resolver.nameservers = list(_FALLBACK_NAMESERVERS)
         resolver.lifetime = timeout
         resolver.timeout = max(1.0, timeout / 2)
+        # EDNS with a 1232-byte buffer (the DNS Flag Day 2020 size): without it an answer
+        # is limited to 512 bytes, and a resolver that trims a big TXT set to fit instead
+        # of setting TC hid ozon.ru's SPF among its 33 TXT records ("SPF-записи нет",
+        # external review, 30.11). A truncated answer is still retried over TCP.
+        resolver.use_edns(0, 0, 1232)
         self._resolver = resolver
         self._configure(resolver)
 

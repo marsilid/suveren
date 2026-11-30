@@ -349,3 +349,14 @@ def test_a_policy_404_is_asked_twice_before_it_counts():
 
     info = asyncio.run(go())
     assert info.fetched and info.error is None and not answers
+
+
+def test_storage_advice_says_the_condition_when_it_is_not_sure():
+    from suveren.compliance import _storage_advice
+
+    sure = _storage_advice(sure=True, forms=True)
+    assert sure.startswith("Перенесите сайт и базу данных")
+    no_forms = _storage_advice(sure=False, forms=False)
+    assert no_forms.startswith("Форм сбора данных на проверенных страницах нет")
+    doubt = _storage_advice(sure=False, forms=True)
+    assert doubt.startswith("Уточните у хостинга")

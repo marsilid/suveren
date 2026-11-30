@@ -237,3 +237,10 @@ def test_node_exists_tells_empty_node_from_missing_name():
             return [await doh.node_exists(n) for n in names]
 
     assert asyncio.run(go()) == [True, False, None]
+
+
+def test_resolvers_ask_with_edns_so_big_txt_sets_are_not_trimmed():
+    """ozon.ru has 33 TXT records: in 512 bytes a resolver kept 9 and dropped the SPF."""
+    for resolver in (SystemResolver(2.0), DotResolver(2.0)):
+        assert resolver._resolver.edns == 0
+        assert resolver._resolver.payload == 1232

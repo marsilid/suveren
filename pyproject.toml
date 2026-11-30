@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "suveren"
-version = "3.0.2"
+version = "3.0.3"
 description = "Аудит сайта и компании: иностранные сервисы, 152-ФЗ, блокировки РКН, ЕГРЮЛ и санкционные списки"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -22,7 +22,11 @@ classifiers = [
     "Topic :: Security",
 ]
 dependencies = [
-    "httpx>=0.27",
+    # net.py puts its public-addresses-only backend into httpx's connection pool, which
+    # httpx has no public way to do: a new major version could drop it silently. Raise the
+    # bounds after tests/test_net.py passes on the new versions.
+    "httpx>=0.27,<0.30",
+    "httpcore>=1.0,<2",
     "certifi>=2026.10.19",  # PYSEC-2026-4320 in earlier versions (pip-audit)
     "dnspython>=2.9.2",  # CVE-2026-128089 in earlier versions (pip-audit)
     "typer>=0.12",

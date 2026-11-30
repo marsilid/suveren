@@ -333,6 +333,9 @@ def issuer_org(cert: dict[str, Any]) -> str | None:
 # --- Network -----------------------------------------------------------------------
 
 
+APEX_PAUSE = 1.0  # seconds before the site's own NS, MX or A is asked again
+
+
 class Collector:
     def __init__(self, resolver: DnsResolver, client: httpx.AsyncClient, timeout: float) -> None:
         self.resolver = resolver
@@ -348,6 +351,8 @@ class Collector:
         self.tls_intercepted = ""
         # The home page came packed in an encoding we cannot unpack ("br"): no HTML.
         self.packed = ""
+        # Set-Cookie lines of the redirect hops before the home page (bare name to www.).
+        self.hop_cookies: list[str] = []
 
     async def net_info(self, ip: str) -> NetInfo:
         if ip not in self._net_cache:
@@ -410,20 +415,30 @@ class Collector:
         found = await asyncio.gather(*(self._host_infos(h) for h in hosts))
         return [info for infos in found for info in infos]
 
+    async def _apex(self, name: str, rtype: str) -> list[str]:
+        """NS, MX and A of the site, asked once more after a lost answer: in a batch the
+        first sites started together lost all three through Yandex DoT (prerelease run
+        2026-11-30), and the report lost its DNS, mail and hosting with them."""
+        try:
+            return await self.resolver.resolve(name, rtype)
+        except DnsLookupError:
+            await asyncio.sleep(APEX_PAUSE)
+            return await self.resolver.resolve(name, rtype)
+
     async def ns(self, domain: str) -> list[HostInfo]:
-        records = await self.resolver.resolve(domain, "NS")
+        records = await self._apex(domain, "NS")
         return await self._hosts(sorted({r.rstrip(".").lower() for r in records})[:MAX_HOSTS])
 
     async def mx(self, domain: str) -> list[HostInfo]:
-        return await self._hosts(parse_mx(await self.resolver.resolve(domain, "MX"))[:MAX_HOSTS])
+        return await self._hosts(parse_mx(await self._apex(domain, "MX"))[:MAX_HOSTS])
 
     async def web(self, host: str) -> list[NetInfo]:
         """The site's servers by IPv4 and IPv6: a site in Russia by A and abroad by AAAA
         sends every visitor with IPv6, and their form data, abroad (PD-007)."""
-        ips = await self.resolver.resolve(host, "A")
+        ips = await self._apex(host, "A")
         if not ips and not host.startswith("www."):
             host = f"www.{host}"
-            ips = await self.resolver.resolve(host, "A")
+            ips = await self._apex(host, "A")
         try:
             ips6 = await self.resolver.resolve(host, "AAAA")
         except DnsLookupError:
@@ -472,6 +487,7 @@ class Collector:
                 self.https_unanswered = describe(last_error)
             if PACKED_HEADER in resp.headers:
                 self.packed = resp.headers[PACKED_HEADER]
+            self.hop_cookies = [v for r in resp.history for v in r.headers.get_list("set-cookie")]
             return str(resp.url), resp.status_code, resp.text[:MAX_HTML_CHARS], resp.headers
         if last_error is not None:
             note_unreachable(last_error)
@@ -821,7 +837,7 @@ async def collect(
         elif key == "homepage":
             facts.final_url, facts.page_status, facts.html, headers = value
             facts.headers = {k.lower(): v for k, v in headers.items()}
-            facts.set_cookies = headers.get_list("set-cookie")
+            facts.set_cookies = c.hop_cookies + headers.get_list("set-cookie")
             facts.http_problem = bot_wall(facts.page_status, facts.html)
             facts.https_unanswered = c.https_unanswered
             if c.packed:

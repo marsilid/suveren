@@ -55,6 +55,24 @@ def test_partial_policy_lists_missing_sections():
     assert "71634598" in check.recommendation
 
 
+def test_basis_and_operator_in_the_wording_a_real_policy_uses():
+    """A landing builder's policy (external review, 30.11): the legal basis came as
+    "на основании и в соответствии со ст. 24", the operator only in the page footer."""
+    policy = (
+        "Настоящая Политика разработана на основании и в соответствии со ст. 24 Конституции "
+        "РФ, Федеральным законом от 27.07.2006 N 152-ФЗ. Все права защищены — "
+        'ООО "ЦЕНТР ТЕСТОВЫХ БЮДЖЕТОВ". 614000, Пермский край, г. Пермь, ул. Примерная, 1'
+    )
+    missing = missing_sections(policy)
+    assert "правовые основания обработки" not in missing
+    assert "сведения об операторе (наименование, ИНН или адрес)" not in missing
+
+
+def test_a_company_name_alone_is_not_the_operator_details():
+    missing = missing_sections("Сайт принадлежит ООО «Ромашка». Звоните нам.")
+    assert "сведения об операторе (наименование, ИНН или адрес)" in missing
+
+
 def test_consent_hidden_in_offer_is_found_but_cookie_wording_is_not():
     quote = implied_in_document(text("offer_with_consent.txt"))
     assert quote and quote.startswith("Регистрация на Сайте означает согласие")

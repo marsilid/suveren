@@ -121,3 +121,28 @@ def test_the_reason_reaches_the_152fz_section_and_json():
 
 def test_tls_error_class_is_recognised():
     assert "ошибка TLS" in home_reason(ssl.SSLError("bad handshake"))
+
+
+def test_cookies_set_on_a_redirect_hop_are_kept():
+    """invitro.ru, 30.11: the session cookie came on the hop to www., not on the page."""
+
+    def handler(request):
+        if request.url.host == "shop.ru":
+            return httpx.Response(
+                301,
+                headers=[("location", "https://www.shop.ru/"), ("set-cookie", "sid=1; Path=/")],
+            )
+        return httpx.Response(
+            200, text=PAGE, headers=[("content-type", "text/html"), ("set-cookie", "lang=ru")]
+        )
+
+    def make_client(timeout, *, verify=True):
+        return httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=True)
+
+    async def go():
+        async with make_client(5) as client:
+            c = Collector(Resolver({}), client, 5)
+            await c.homepage("shop.ru")
+            return c.hop_cookies
+
+    assert asyncio.run(go()) == ["sid=1; Path=/"]

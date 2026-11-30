@@ -25,7 +25,7 @@ from suveren.advice import (
 from suveren.brand import Brand
 from suveren.checks import GROUP_152, GROUP_BLOCK, Status
 from suveren.company import CompanyReport
-from suveren.fines import DISCLAIMER, rub, span
+from suveren.fines import DISCLAIMER, MODEL_NOTES, rub, span
 from suveren.migration import plan as migration_plan
 from suveren.models import Category, Report
 from suveren.sanctions import SOURCE_TITLES
@@ -122,6 +122,7 @@ def _environment() -> Environment:
     env.filters["msk"] = lambda dt: dt.astimezone(MSK).strftime("%d.%m.%Y %H:%M МСК")
     env.filters["ru_date"] = lambda iso: date.fromisoformat(iso).strftime("%d.%m.%Y")
     env.globals["fines_disclaimer"] = DISCLAIMER
+    env.globals["fines_notes"] = MODEL_NOTES
     return env
 
 
@@ -197,8 +198,13 @@ def summary_tiles(report: Report) -> list[dict[str, str]]:
     tiles.append(
         {
             "label": "Штрафы по КоАП",
-            "value": f"до {rub(fines.total('legal'))}" if fines and fines.counted else "нет",
-            "tone": "fail" if fines and fines.counted else "ok",
+            # Conditional fines are not "none": they depend on facts unseen from outside.
+            "value": f"до {rub(fines.total('legal'))}"
+            if fines and fines.counted
+            else f"возможны: {len(fines.listed)}"
+            if fines
+            else "нет",
+            "tone": "fail" if fines and fines.counted else "warn" if fines else "ok",
             "href": pd,
         }
     )

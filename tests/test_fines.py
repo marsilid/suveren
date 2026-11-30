@@ -140,3 +140,19 @@ def test_one_page_summary_for_a_director():
     assert "Content-Security-Policy" in html
     clean = render_summary_html(Report("example.ru"))
     assert "Серьёзных рисков не найдено" in clean and "Штрафы" not in clean
+
+
+def test_small_business_is_fined_as_a_sole_trader_or_half_the_company():
+    """ст. 4.1.2 КоАП (external review, 30.11): most audited sites belong to small firms,
+    and "до 6 млн ₽" scared a coffee shop more than the law allows."""
+    from suveren.fines import FOREIGN_SIGN_IN, LOCALISATION, MODEL_NOTES, POLICY_NOT_PUBLISHED
+
+    assert POLICY_NOT_PUBLISHED.small_business == (10_000, 20_000)  # ИП named: as ИП
+    assert FOREIGN_SIGN_IN.small_business == (250_000, 350_000)  # not named: half
+    assert LOCALISATION.small_business == LOCALISATION.legal  # ИП fined as a company
+    est = estimate([Check("x", "Политика", Status.FAIL, id="SUV-PD-001")])
+    data = est.to_dict()
+    assert data["total_max_small_business"] == 20_000
+    assert data["items"][0]["small_business"] == [10_000, 20_000]
+    assert data["model_notes"] == list(MODEL_NOTES)
+    assert any("4.1.1" in n for n in MODEL_NOTES) and any("2.9" in n for n in MODEL_NOTES)

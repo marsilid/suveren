@@ -34,7 +34,7 @@
   <section class="card">
     <h2>Штрафы</h2>
     {% if fines.counted %}
-    <p><strong>До {{ fines.total("legal") | rub }}</strong> для юрлица по найденным нарушениям (статей: {{ fines.counted | length }}).</p>
+    <p><strong>До {{ fines.total("legal") | rub }}</strong> для юрлица по найденным нарушениям (статей: {{ fines.counted | length }}), для малого и среднего бизнеса — до {{ fines.total("small_business") | rub }}; за первое нарушение возможно предупреждение (ст. 4.1.1 КоАП).</p>
     {% else %}
     <p>Безусловных штрафов по найденному нет.</p>
     {% endif %}

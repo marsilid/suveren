@@ -217,6 +217,23 @@ def test_report_tiles_and_table_of_contents():
         assert f'id="{anchor}"' in html
 
 
+def test_fines_tile_tells_conditional_fines_from_none():
+    """The tile said "нет" while the fines table listed possible fines (30.11)."""
+    from suveren.catalog import BY_ID
+    from suveren.models import Report
+    from suveren.report import summary_tiles
+
+    def tile(checks):
+        tiles = {t["label"]: t for t in summary_tiles(Report("example.ru", checks=checks))}
+        return tiles["Штрафы по КоАП"]["value"], tiles["Штрафы по КоАП"]["tone"]
+
+    sign_in = BY_ID["SUV-LAW-001"]
+    policy = BY_ID["SUV-PD-001"]
+    assert tile([]) == ("нет", "ok")
+    assert tile([Check(sign_in.group, sign_in.title, Status.FAIL)]) == ("возможны: 1", "warn")
+    assert tile([Check(policy.group, policy.title, Status.FAIL)]) == ("до 60 тыс. ₽", "fail")
+
+
 def test_report_links_are_short_and_reasons_lead_to_checks():
     from suveren.catalog import BY_ID
     from suveren.report import linkify, render_html

@@ -78,6 +78,23 @@ def _edge(headers: dict[str, str]) -> tuple[str, Service, str] | None:
     return None
 
 
+# DDoS protection that names itself in the Server header. Its anycast addresses answer
+# from many countries; with the network's owner unknown (Team Cymru did not answer) the
+# geolocation database put rbc.ru and foxford.ru "abroad" (external review, 30.11).
+_SHIELD_SERVERS = {"qrator": "Qrator", "ddos-guard": "DDoS-Guard", "servicepipe": "Servicepipe"}
+
+
+def _shield(headers: dict[str, str]) -> tuple[Service, str] | None:
+    """(the protection service, the Server header) when the answer came through it."""
+    server = headers.get("server", "")
+    for mark, name in _SHIELD_SERVERS.items():
+        if mark in server.lower():
+            found = next((s for s in db.INFRA_SERVICES if s.name == name), None)
+            if found:
+                return found, server
+    return None
+
+
 def _from_service(category: Category, service: Service, evidence: str) -> Dependency:
     return Dependency(
         category=category,
@@ -214,6 +231,12 @@ def find_dependencies(facts: Facts) -> tuple[list[Dependency], list[str]]:
             # AWS serves CloudFront from its hosting AS: only the answer tells them apart.
             # As "hosting", aviasales.ru got "database abroad" (SUV-PD-007) and 6 млн ₽.
             service, evidence = edge[1], f"{evidence}, заголовок {edge[2]}"
+        # Only when the network's owner is unknown: hh.ru, 2gis.ru and tbank.ru answer
+        # "Server: ddos-guard"/"qrator" from their own networks, which say more.
+        if service is None and net.asn is None and not net.as_name:
+            shield = _shield(facts.headers)
+            if shield:
+                service, evidence = shield[0], f"{evidence}, заголовок server: {shield[1]}"
         if service:
             category = Category.CDN if service.cdn else Category.HOSTING
             hidden_origin |= service.cdn

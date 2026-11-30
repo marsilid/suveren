@@ -33,6 +33,19 @@ DISCLAIMER = (
     "найденные проблемы без условий, по одной статье на нарушение; условные штрафы, "
     "«внимание» и «не проверено» — нет."
 )
+# What the amounts leave out (external review, 30.11): the model sums the maxima for a
+# large company, while most sites belong to small businesses. Shown under every table and
+# kept in JSON ("model_notes"). Not reviewed by a lawyer yet.
+MODEL_NOTES = (
+    "Малый и средний бизнес (ст. 4.1.2 КоАП) штрафуют как ИП, а если статья ИП не называет, "
+    "— от половины минимального до половины максимального штрафа юрлица (столбец «МСП»). "
+    "У части статей есть исключения: применимость к вашему случаю уточните у юриста.",
+    "За первое нарушение малому и среднему бизнесу штраф могут заменить предупреждением, "
+    "если нет вреда и угрозы вреда (ст. 4.1.1 КоАП).",
+    "Если нарушение малозначительное, от ответственности могут освободить устным замечанием "
+    "(ст. 2.9 КоАП).",
+    "Срок давности и то, было ли нарушение раньше, оценка не учитывает.",
+)
 CHECKED = "2026-10-17"
 
 Range = tuple[int, int]
@@ -56,6 +69,14 @@ class Fine:
     @property
     def sole_trader(self) -> Range:
         return self.entrepreneur or self.official
+
+    @property
+    def small_business(self) -> Range:
+        """A small or medium business (ст. 4.1.2 КоАП): the sole trader's fine when the
+        article names sole traders, else half the legal entity's range (ч. 2)."""
+        if self.entrepreneur:
+            return self.entrepreneur
+        return self.legal[0] // 2, self.legal[1] // 2
 
 
 # КоАП, ст. 13.11 ч. 3: the policy is not published.
@@ -168,6 +189,7 @@ class FineItem:
             "legal_entity": list(f.legal),
             "official": list(f.official),
             "sole_trader": list(f.sole_trader),
+            "small_business": list(f.small_business),
             "citizen": list(f.citizen),
             "repeat_legal_entity": list(f.repeat_legal) if f.repeat_legal else None,
         }
@@ -188,7 +210,7 @@ class FineEstimate:
 
     def total(self, who: str = "legal") -> int:
         """Sum of the maximum fines for the problems. ``who``: legal, sole_trader,
-        official or citizen."""
+        small_business, official or citizen."""
         return sum(getattr(i.fine, who)[1] for i in self.counted)
 
     def __bool__(self) -> bool:
@@ -198,8 +220,10 @@ class FineEstimate:
         return {
             "total_max_legal_entity": self.total("legal"),
             "total_max_sole_trader": self.total("sole_trader"),
+            "total_max_small_business": self.total("small_business"),
             "items": [i.to_dict() for i in self.items],
             "disclaimer": DISCLAIMER,
+            "model_notes": list(MODEL_NOTES),
             "checked": CHECKED,
         }
 

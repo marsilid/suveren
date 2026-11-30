@@ -10,19 +10,20 @@
   {% if fines.counted %}<div class="card fines">{% else %}<details class="card fines calm">{% endif %}
     {% if fines.counted %}
     <h3>Потенциальные штрафы: до {{ fines.total("legal") | rub }} для юрлица</h3>
-    <p class="muted-sum">Для ИП — до {{ fines.total("sole_trader") | rub }}. Сумма максимальных штрафов по найденным проблемам, по одной статье на каждую. Штрафы, которые зависят от обстоятельств, не видных снаружи, показаны ниже, но в сумму не входят.</p>
+    <p class="muted-sum">Для ИП — до {{ fines.total("sole_trader") | rub }}, для малого и среднего бизнеса — до {{ fines.total("small_business") | rub }}. Сумма максимальных штрафов по найденным проблемам, по одной статье на каждую. Штрафы, которые зависят от обстоятельств, не видных снаружи, показаны ниже, но в сумму не входят.</p>
     {% else %}
     <summary>Безусловных штрафов нет · возможны в зависимости от обстоятельств: {{ fines.items | length }}</summary>
     {% endif %}
     <div class="table-wrap">
     <table>
-      <thead><tr><th>Нарушение</th><th>Статья</th><th>Юрлицо</th><th>ИП</th><th>Должностное лицо</th><th>Повторно, юрлицо</th></tr></thead>
+      <thead><tr><th>Нарушение</th><th>Статья</th><th>Юрлицо</th><th>МСП</th><th>ИП</th><th>Должностное лицо</th><th>Повторно, юрлицо</th></tr></thead>
       <tbody>
       {% for i in fines.items %}
         <tr{% if not i.counted %} class="possible"{% endif %}>
           <td>{{ i.title }}{% if i.note %}<br><small>{{ i.note }}</small>{% endif %}{% if not i.counted %}<br><small>условный: не входит в сумму</small>{% endif %}</td>
           <td><a href="{{ i.fine.url }}" target="_blank" rel="noopener">{{ i.fine.article }}</a></td>
           <td>{{ i.fine.legal | span }}</td>
+          <td>{{ i.fine.small_business | span }}</td>
           <td>{{ i.fine.sole_trader | span }}</td>
           <td>{{ i.fine.official | span }}</td>
           <td>{% if i.fine.repeat_legal %}{{ i.fine.repeat_legal | span }} ({{ i.fine.repeat_article }}){% else %}—{% endif %}</td>
@@ -32,6 +33,7 @@
     </table>
     </div>
     <p class="muted-sum">{{ fines_disclaimer }}</p>
+    <ul class="muted-sum">{% for note in fines_notes %}<li>{{ note }}</li>{% endfor %}</ul>
   {% if fines.counted %}</div>{% else %}</details>{% endif %}
   {% endif %}
   {# The data-flow table below lists the countries; cross-border advice is given once. #}

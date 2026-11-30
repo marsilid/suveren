@@ -246,3 +246,54 @@ def test_brotli_bomb_is_cut():
 def test_broken_brotli_is_an_error_not_a_page():
     with pytest.raises(httpx.DecodingError):
         _read(bytes([255, 255, 255]) + b" not brotli at all", "br")
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        "http://169.254.169.254/latest/meta-data/",  # cloud metadata
+        "http://10.0.0.1/admin",
+        "http://[::1]/",
+        "http://inside.test/",  # a name that resolves to a private address
+    ],
+)
+def test_a_live_hostile_site_cannot_redirect_into_the_network(monkeypatch, location):
+    """Shown on a real server and real sockets (external review, 30.11), not a mock: a
+    site the scan is allowed to reach answers with a redirect into the operator's
+    network, and the next hop is refused before a connection is opened."""
+    real_is_public = net.is_public
+    # The hostile site itself listens on 127.0.0.1; only that address counts as public.
+    monkeypatch.setattr(net, "is_public", lambda ip: str(ip) == "127.0.0.1" or real_is_public(ip))
+    real_getaddrinfo = asyncio.BaseEventLoop.getaddrinfo
+
+    async def getaddrinfo(self, host, port, **kw):
+        if host == "inside.test":
+            return [(2, 1, 6, "", ("10.1.2.3", port))]
+        return await real_getaddrinfo(self, host, port, **kw)
+
+    monkeypatch.setattr(asyncio.BaseEventLoop, "getaddrinfo", getaddrinfo)
+    hops: list[bytes] = []
+
+    async def hostile(reader, writer):
+        hops.append(await reader.readuntil(b"\r\n\r\n"))
+        writer.write(
+            f"HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n"
+            "Connection: close\r\n\r\n".encode()
+        )
+        await writer.drain()
+        writer.close()
+
+    async def go():
+        server = await asyncio.start_server(hostile, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        try:
+            async with make_client(5) as client:
+                with pytest.raises(httpx.ConnectError) as caught:
+                    await client.get(f"http://127.0.0.1:{port}/")
+                return str(caught.value)
+        finally:
+            server.close()
+
+    why = asyncio.run(go())
+    assert len(hops) == 1  # the hostile site was asked once, the internal hop never
+    assert net.BLOCKED in why
