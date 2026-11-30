@@ -2,7 +2,9 @@
 <html lang="ru">
 <head>
 <meta charset="utf-8">
-{# The report quotes sites: no script runs in it and nothing loads from outside. #}
+{# The report quotes sites: no script runs in it and nothing loads from outside.
+   Enhancements (filter / expand-all / back-to-top) are CSS-only on purpose:
+   adding script-src to this CSP would turn any unescaped site string into XSS. #}
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' rx='8' fill='%230e1418'/%3E%3Cpath d='M9 9 L20 31 L31 9' fill='none' stroke='%235fb3b3' stroke-width='6'/%3E%3C/svg%3E">
@@ -10,18 +12,19 @@
 <style>
 {{ font_faces }}
   /* The terminal's palette (view.py): teal accent, green / amber / red for statuses.
-     Dark uses the terminal's colours as they are; light darkens them for contrast. */
+     Dark uses the terminal's colours as they are; light darkens them for contrast.
+     Light values below are tuned to >= 4.5:1 on --surface for normal-size text (WCAG AA). */
   :root {
     --bg: #f5f6f7; --surface: #ffffff; --border: #e1e4e8; --text: #1c2024; --muted: #5f6873;
-    --accent: #2b8a8a; --code-bg: #eef1f3;
-    --high: #c93c35; --medium: #a8740f; --low: #2b8a8a; --info: #6b7280;
-    --grade-a: #4f8a3c; --grade-b: #7a9a3a; --grade-c: #b8860b; --grade-d: #c26a1c; --grade-f: #c93c35;
+    --accent: #1f6f6f; --code-bg: #eef1f3;
+    --high: #b3261e; --medium: #8a5a00; --low: #2f5f9e; --info: #6b7280;
+    --grade-a: #3d6b2c; --grade-b: #5f7a2a; --grade-c: #8a6508; --grade-d: #9c5210; --grade-f: #b3261e;
   }
   @media (prefers-color-scheme: dark) {
     :root {
       --bg: #17191c; --surface: #1f2226; --border: #30353b; --text: #e6e8eb; --muted: #9aa1aa;
       --accent: #5fb3b3; --code-bg: #262a2f;
-      --high: #e5534b; --medium: #e6b450; --low: #5fb3b3; --info: #9aa1aa;
+      --high: #e5534b; --medium: #e6b450; --low: #7fa7d9; --info: #9aa1aa;
       --grade-a: #7fb069; --grade-b: #a9c46a; --grade-c: #e6b450; --grade-d: #d9822b; --grade-f: #e5534b;
     }
   }
@@ -32,6 +35,8 @@
   }
   .wrap { max-width: 1040px; margin: 0 auto; padding: 32px 16px 64px; }
   header.top { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; flex-wrap: wrap; }
+  /* The suffix ("проверка сайта") sits next to the wordmark; the meta goes to the right edge. */
+  header.top .brand-suffix { margin-right: auto; margin-left: -8px; }
   .brand { font-weight: 700; letter-spacing: .02em; color: var(--accent); }
   .wordmark { font-size: 20px; font-family: 'Suveren Sans', 'Segoe UI', system-ui, sans-serif; font-weight: 700;
               letter-spacing: .04em; color: var(--text); white-space: nowrap; }
@@ -39,7 +44,8 @@
   .brand-suffix { color: var(--muted); font-weight: 400; margin-left: .5em; }
   .brand-logo { height: 28px; max-width: 160px; vertical-align: middle; margin-right: 10px; object-fit: contain; }
   .meta { color: var(--muted); font-size: 13px; }
-  h1 { font-size: 28px; margin: 8px 0 24px; word-break: break-all; }
+  /* break-all tore normal words and digits; anywhere only breaks over-long tokens (domains, hashes). */
+  h1 { font-size: 28px; margin: 8px 0 24px; word-break: normal; overflow-wrap: anywhere; }
   h2 { font-size: 20px; margin: 40px 0 16px; }
   h2[id], .check[id], .finding[id] { scroll-margin-top: 64px; }
   .check:target, .finding:target { box-shadow: inset 3px 0 0 var(--accent); background: var(--code-bg); }
@@ -69,6 +75,7 @@
   .toc a:hover { background: var(--surface); color: var(--text); }
   .toc b { font-weight: 700; margin-left: 2px; }
   .toc .c-fail { color: var(--high); } .toc .c-warn { color: var(--medium); }
+  .c-fail { color: var(--high); } .c-warn { color: var(--medium); }
   .card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 20px; }
   .summary { display: grid; gap: 18px; }
   .grades { display: grid; grid-template-columns: 1fr 1fr; gap: 16px 28px; }
@@ -87,6 +94,11 @@
   .grade.grade-partial { font-size: 30px; } .mini-grade.grade-partial { font-size: 11px; }
   .grade-A { color: var(--grade-a); } .grade-B { color: var(--grade-b); } .grade-C { color: var(--grade-c); }
   .grade-D { color: var(--grade-d); } .grade-F { color: var(--grade-f); }
+  /* Secondary metric: smaller ring so the overall grade wins the first glance. */
+  .g-secondary .grade { width: 64px; height: 64px; border-width: 5px; font-size: 22px; }
+  .g-secondary .g-title { font-size: 15px; }
+  .verdict { margin: 0; font-size: 15.5px; }
+  .verdict b { font-weight: 700; }
   .score { font-size: 15px; color: var(--muted); margin-bottom: 6px; }
   .score strong { color: var(--text); font-size: 22px; }
   .counts { color: var(--muted); font-size: 14px; margin-bottom: 14px; }
@@ -97,23 +109,30 @@
   .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; vertical-align: -1px; }
   .sev-high { color: var(--high); } .sev-medium { color: var(--medium); }
   .sev-low { color: var(--low); } .sev-info { color: var(--info); } .sev-ok { color: var(--grade-a); }
+  .st-ok { color: var(--grade-a); } .st-warn { color: var(--medium); }
+  .st-fail { color: var(--grade-f); } .st-unknown { color: var(--info); }
+  /* Tinted badge: saturated text on a light tint of the same hue reads >= 4.5:1 in both themes
+     (the old solid background + --bg text was ~4.1:1 in light). Falls back to plain surface. */
   .badge {
     display: inline-block; min-width: 76px; text-align: center; padding: 2px 8px; border-radius: 6px;
     font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em;
-    background: currentColor; white-space: nowrap;
+    background: color-mix(in srgb, currentColor 14%, var(--surface)); white-space: nowrap;
   }
-  .badge span { color: var(--bg); }
+  .badge span { color: inherit; }
+  .badge-sm { min-width: 0; font-size: 10.5px; padding: 1px 7px; letter-spacing: .03em; }
   .finding { border-left: 4px solid currentColor; padding: 14px 16px; margin-bottom: 10px; }
   .finding .head { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
   .finding h3 { margin: 0; font-size: 15px; color: var(--text); }
-  .finding p { margin: 8px 0 0; color: var(--text); }
+  .finding p { margin: 8px 0 0; color: var(--text); max-width: 72ch; }
   .finding .fix { color: var(--text); }
-  .finding .fix::before { content: "Что делать: "; font-weight: 600; color: var(--accent); }
+  .finding .fix::before { content: "Что делать: "; font-weight: 700; color: var(--text); }
   .note { border-left: 4px solid var(--medium); padding: 12px 16px; margin: 0 0 12px; color: var(--muted); }
+  .note.warn { color: var(--text); }
+  .note.warn b { color: var(--medium); }
   table { border-collapse: collapse; width: 100%; font-size: 13.5px; }
   th, td { text-align: left; vertical-align: top; padding: 7px 10px; border-bottom: 1px solid var(--border); }
   th { color: var(--muted); font-weight: 500; }
-  td { word-break: break-word; }
+  td { word-break: normal; overflow-wrap: anywhere; }
   td.country, .nowrap { white-space: nowrap; word-break: normal; }
   span.evidence { color: var(--muted); font-family: 'Suveren Mono', ui-monospace, Consolas, monospace; font-size: 12px; }
   section.card th { width: 210px; }
@@ -126,11 +145,19 @@
   .check .icon { width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center;
     font-weight: 800; font-size: 13px; background: currentColor; }
   .check .icon span { color: var(--bg); }
+  /* 4. "Not checked" is not a verdict: a hollow ring, not a filled dot like the others. */
+  .check .icon.st-unknown { background: transparent; border: 2px dashed currentColor; }
+  .check .icon.st-unknown span { color: currentColor; }
+  /* 5. Skipped checks are compact and quiet: the real findings stand out among them. */
+  .check[data-st="unknown"] { padding-top: 9px; padding-bottom: 9px; }
+  .check[data-st="unknown"] h3 { font-weight: 500; color: var(--muted); }
+  .check[data-st="unknown"] p { color: var(--muted); font-size: 13.5px; margin-top: 2px; }
   .check h3 { margin: 1px 0 0; font-size: 15px; }
-  .check .cid { color: var(--muted); font: 500 11px 'Suveren Mono', ui-monospace, Consolas, monospace; margin-left: 6px; white-space: nowrap; }
-  .check p { margin: 4px 0 0; grid-column: 2; }
+  .check .cid { color: var(--muted); font: 500 11px 'Suveren Mono', ui-monospace, Consolas, monospace; margin-left: 6px; white-space: nowrap; text-decoration: none; }
+  a.cid:hover { color: var(--accent); text-decoration: underline; }
+  .check p { margin: 4px 0 0; grid-column: 2; max-width: 72ch; }
   .check .fix { color: var(--text); }
-  .check .fix::before { content: "Что делать: "; font-weight: 600; color: var(--accent); }
+  .check .fix::before { content: "Что делать: "; font-weight: 700; color: var(--text); }
   .check details.evidence { grid-column: 2; margin: 6px 0 0; font-size: 13.5px; }
   .check details.evidence summary { cursor: pointer; color: var(--muted); }
   .check details.evidence dl { margin: 6px 0 0; }
@@ -167,7 +194,10 @@
   .move ol { margin: 8px 0 6px 20px; padding: 0; color: var(--text); }
   .move .muted-sum { color: var(--muted); }
   .move li { margin: 3px 0; }
+  /* Closed <details> content: current Chromium hides it in a ::details-content slot, so the
+     child rule alone opens nothing; the pseudo rule stays separate (unknown -> rule dropped). */
   @media print { details > *:not(summary) { display: block; } }
+  @media print { details::details-content { content-visibility: visible; display: block; } }
   .muted-note { color: var(--muted); font-size: 13px; margin: -8px 0 12px; }
   .cutoff { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; padding: 12px; margin-top: 10px; }
   .cutoff figure { margin: 0; }
@@ -196,17 +226,69 @@
   ol.actions li { margin: 0 0 12px; padding-left: 4px; }
   ol.actions li:last-child { margin-bottom: 0; }
   ol.actions li::marker { font-weight: 800; }
-  ol.actions span { color: var(--text); display: block; }
+  ol.actions > li > span { color: var(--text); display: block; }
+  ol.actions small .badge { margin-right: 6px; vertical-align: 1px; }
   ol.actions small { color: var(--muted); font-size: 13px; }
   .mini-grade { display: inline-grid; place-items: center; width: 28px; height: 28px; border-radius: 50%;
     border: 3px solid currentColor; font-weight: 800; margin-right: 6px; }
   a { color: var(--accent); }
   footer { margin-top: 48px; color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--border); padding-top: 16px; }
+
+  /* --- Progressive, CSS-only enhancements (no JS: the CSP stays script-free). --- */
+  .totop {
+    position: fixed; right: 14px; bottom: 14px; z-index: 6; width: 40px; height: 40px;
+    display: grid; place-items: center; border-radius: 50%; text-decoration: none;
+    background: var(--surface); color: var(--accent); border: 1px solid var(--border);
+    font-size: 18px; font-weight: 700; box-shadow: 0 2px 8px rgb(0 0 0 / .12);
+  }
+  .totop:hover { border-color: var(--accent); }
+  .filters { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 12px 0 0; }
+  .filters input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+  .filters label {
+    cursor: pointer; padding: 4px 12px; border-radius: 999px; font-size: 13px;
+    border: 1px solid var(--border); background: var(--surface); color: var(--muted);
+  }
+  .filters label:hover { color: var(--text); }
+  .filters input:checked + label { background: var(--accent); border-color: var(--accent); color: var(--bg); font-weight: 600; }
+  .filters input:focus-visible + label { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .filters .sep { width: 1px; height: 18px; background: var(--border); margin: 0 4px; }
+  .filters-label { color: var(--muted); font-size: 12.5px; margin-right: 2px; }
+  .toc-legend { color: var(--muted); font-size: 12.5px; margin: 8px 0 0; }
+  .toc-legend + .card { margin-top: 12px; }
+  .batch-total { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 22px; padding: 12px 18px; margin: 0 0 14px; }
+  .batch-total-label { font-weight: 700; }
+  .batch-total-item { display: inline-flex; align-items: center; }
+  /* Severity filter + expand-all. Scoped to screen so print always shows everything.
+     :has() is unsupported in very old browsers -> chips simply do nothing (all content stays). */
+  @media screen {
+    body:has(#flt-attention:checked) [data-st="ok"],
+    body:has(#flt-attention:checked) [data-st="unknown"],
+    body:has(#flt-attention:checked) details.passed { display: none; }
+    body:has(#flt-unknown:checked) [data-st="ok"],
+    body:has(#flt-unknown:checked) [data-st="warn"],
+    body:has(#flt-unknown:checked) [data-st="fail"],
+    body:has(#flt-unknown:checked) details.passed,
+    body:has(#flt-unknown:checked) .finding { display: none; }
+    body:has(#flt-ok:checked) [data-st="warn"],
+    body:has(#flt-ok:checked) [data-st="fail"],
+    body:has(#flt-ok:checked) [data-st="unknown"],
+    body:has(#flt-ok:checked) .finding { display: none; }
+    body:has(#expand-all:checked) details > *:not(summary) { display: block; }
+    body:has(#expand-all:checked) details::details-content { content-visibility: visible; display: block; }
+  }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
   @media (max-width: 860px) {
     .tiles { grid-template-columns: repeat(2, 1fr); gap: 8px; }
     .tile { padding: 9px 12px; border-radius: 10px; }
     .tile-value { font-size: 17px; }
-    .toc { flex-wrap: nowrap; overflow-x: auto; }
+    .toc { flex-wrap: nowrap; overflow-x: auto;
+           -webkit-mask-image: linear-gradient(90deg, #000 90%, transparent);
+           mask-image: linear-gradient(90deg, #000 90%, transparent); }
+    .filters { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; padding-bottom: 2px;
+               -webkit-mask-image: linear-gradient(90deg, #000 88%, transparent);
+               mask-image: linear-gradient(90deg, #000 88%, transparent); }
+    .filters label, .filters-label { flex: none; white-space: nowrap; }
   }
   @media print { .toc { display: none; } .tiles { grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); } }
   @media screen and (max-width: 860px) { .tile:last-child:nth-child(odd) { grid-column: span 2; } }
@@ -215,16 +297,52 @@
     .grades { grid-template-columns: 1fr; }
     .grade { width: 64px; height: 64px; border-width: 5px; font-size: 28px; }
     .grade.grade-num { font-size: 22px; }
+    .g-secondary .grade { width: 52px; height: 52px; font-size: 18px; }
     td.evidence { display: none; }
     /* Wide tables scroll sideways instead of squeezing a column to a word per line. */
     .table-wrap table { min-width: 560px; }
   }
-  @media print { body { background: #fff; } .card, .check, tr { break-inside: avoid; } h2 { break-after: avoid; } }
+  /* On phones, wide tables become stacked cards: every column stays readable,
+     nothing is hidden and there is no silent horizontal clipping. */
+  @media (max-width: 700px) {
+    .cards-on-mobile table { min-width: 0; }
+    .cards-on-mobile thead { display: none; }
+    .cards-on-mobile table, .cards-on-mobile tbody, .cards-on-mobile tr, .cards-on-mobile td { display: block; width: 100%; }
+    .cards-on-mobile tr { border-bottom: 1px solid var(--border); padding: 6px 0; }
+    .cards-on-mobile tr:last-child { border-bottom: 0; }
+    .cards-on-mobile td { border-bottom: 0; padding: 3px 10px; }
+    .cards-on-mobile td::before { content: attr(data-label); display: block; color: var(--muted); font-size: 11.5px; text-transform: uppercase; letter-spacing: .03em; }
+    .cards-on-mobile td[data-label=""]::before, .cards-on-mobile td:not([data-label])::before { content: none; }
+    .cards-on-mobile td.evidence { display: block; }
+    .cards-on-mobile tr.group td { background: var(--code-bg); border-radius: 6px; margin: 4px 0; }
+    .cards-on-mobile tr.group td::before { content: none; }
+    .cards-on-mobile .nowrap { white-space: normal; overflow-wrap: anywhere; }
+    /* key/value requisites: label above value, full width */
+    .kv th, .kv td { display: block; width: auto; }
+    .kv th { padding: 8px 10px 0; border-bottom: 0; font-size: 12px; }
+    .kv td { padding: 2px 10px 8px; }
+  }
+  /* Print: force the light palette even if the reader prefers dark, hide chrome. */
+  @media print {
+    :root {
+      --bg: #ffffff; --surface: #ffffff; --border: #c9cdd2; --text: #1c2024; --muted: #4a525c;
+      --accent: #1f6f6f; --code-bg: #eef1f3;
+      --high: #b3261e; --medium: #8a5a00; --low: #2f5f9e; --info: #5f6873;
+      --grade-a: #3d6b2c; --grade-b: #5f7a2a; --grade-c: #8a6508; --grade-d: #9c5210; --grade-f: #b3261e;
+    }
+    body { background: #fff; }
+    .card, .check, tr { break-inside: avoid; }
+    h2 { break-after: avoid; }
+    .totop, .filters, .toc + .toc-legend { display: none; }
+    a { color: var(--text); }
+    .toc { display: none; }
+  }
 </style>
 </head>
 <body>
-<div class="wrap">
+<div class="wrap" id="top">
 {% block content %}{% endblock %}
 </div>
+<a class="totop" href="#top" aria-label="Наверх">↑</a>
 </body>
 </html>

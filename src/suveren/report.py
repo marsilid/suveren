@@ -29,7 +29,7 @@ from suveren.fines import DISCLAIMER, MODEL_NOTES, rub, span
 from suveren.migration import plan as migration_plan
 from suveren.models import Category, Report
 from suveren.sanctions import SOURCE_TITLES
-from suveren.utils import country_name
+from suveren.utils import country_name, plural
 
 # Bar colours for the country breakdown; Russia is always green.
 # The terminal's palette (view.py): Russia green, the rest in its warm and cool tones.
@@ -117,6 +117,8 @@ def _environment() -> Environment:
     env.filters["span"] = span
     env.filters["linkify"] = linkify
     env.filters["web_url"] = web_url
+    # {{ n | plural("проверка", "проверки", "проверок") }} -> the word for n, without n.
+    env.filters["plural"] = plural
     # Readers are in Russia: Moscow time, which has had no daylight saving since 2014.
     env.globals["font_faces"] = _font_faces()
     env.filters["msk"] = lambda dt: dt.astimezone(MSK).strftime("%d.%m.%Y %H:%M МСК")
@@ -183,13 +185,13 @@ def summary_tiles(report: Report) -> list[dict[str, str]]:
         {
             "label": "Проблемы",
             "value": str(by_status[Status.FAIL]),
-            "tone": "fail" if by_status[Status.FAIL] else "ok",
+            "tone": "fail" if by_status[Status.FAIL] else "muted",
             "href": "#todo",
         },
         {
             "label": "Внимание",
             "value": str(by_status[Status.WARN]),
-            "tone": "warn" if by_status[Status.WARN] else "ok",
+            "tone": "warn" if by_status[Status.WARN] else "muted",
             "href": "#todo",
         },
     ]
@@ -199,12 +201,13 @@ def summary_tiles(report: Report) -> list[dict[str, str]]:
         {
             "label": "Штрафы по КоАП",
             # Conditional fines are not "none": they depend on facts unseen from outside.
+            # Nothing found is not "none" either: the check is passive, so no verdict colour.
             "value": f"до {rub(fines.total('legal'))}"
             if fines and fines.counted
             else f"возможны: {len(fines.listed)}"
             if fines
-            else "нет",
-            "tone": "fail" if fines and fines.counted else "warn" if fines else "ok",
+            else "не найдены",
+            "tone": "fail" if fines and fines.counted else "warn" if fines else "muted",
             "href": pd,
         }
     )
@@ -217,7 +220,7 @@ def summary_tiles(report: Report) -> list[dict[str, str]]:
             if any(c.status is Status.FAIL for c in attacks)
             else "warn"
             if attacks
-            else "ok",
+            else "muted",
             "href": "#checks-0" if attacks else "#todo",
         }
     )

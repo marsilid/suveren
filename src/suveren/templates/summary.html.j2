@@ -9,11 +9,12 @@
   </header>
   <h1>{{ report.target }}</h1>
 
-  <section class="card summary-grade">
+  <section class="card summary-grade" id="summary">
     <div class="grade g-{{ overall.grade | lower }}{% if overall.label|length > 1 %} grade-partial{% endif %}">{{ overall.label }}</div>
     <div>
       <h2>Общая оценка: {{ overall.score }} из 100</h2>
       <p class="muted-sum">{{ overall.scope[:1] | upper }}{{ overall.scope[1:] }}. Иностранных сервисов: {{ report.foreign_count }}, независимость {{ report.grade }} ({{ report.score }}/100).</p>
+      {% if overall.label|length > 1 %}<p class="muted-sum"><b>Оценка неполная:</b> часть проверок выполнить не удалось; подробности — в полном отчёте.</p>{% endif %}
     </div>
   </section>
 
@@ -22,7 +23,7 @@
     {% if actions %}
     <ol class="summary-risks">
       {% for a in actions %}
-      <li class="sev-{{ a.severity.name | lower }}"><strong>{{ a.action }}</strong><br><span class="muted-sum">{{ a.reason }}</span></li>
+      <li class="sev-{{ a.severity.name | lower }}"><span class="badge badge-sm sev-{{ a.severity.name | lower }}"><span>{{ a.severity.ru | default(a.severity.name) }}</span></span> <strong>{{ a.action }}</strong><br><span class="muted-sum">{{ a.reason }}</span></li>
       {% endfor %}
     </ol>
     {% else %}
@@ -47,10 +48,12 @@
 </main>
 <style>
   .summary { max-width: 820px; margin: 0 auto; padding: 32px 16px; }
+  .summary h2 { margin: 0 0 10px; font-size: 18px; }
   .summary-grade { display: flex; gap: 20px; align-items: center; }
   .summary-grade .grade { width: 72px; height: 72px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 34px; font-weight: 700; border: 5px solid currentColor; flex: none; }
   .g-a { color: var(--grade-a); } .g-b { color: var(--grade-b); } .g-c { color: var(--grade-c); }
   .g-d { color: var(--grade-d); } .g-f { color: var(--grade-f); }
+  .summary-risks { padding-left: 22px; }
   .summary-risks li { margin: 0 0 12px; }
   .summary-risks .sev-high strong { color: var(--high); }
   .summary-risks .sev-medium strong { color: var(--medium); }
