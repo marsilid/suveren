@@ -229,7 +229,7 @@ def test_fines_tile_tells_conditional_fines_from_none():
 
     sign_in = BY_ID["SUV-LAW-001"]
     policy = BY_ID["SUV-PD-001"]
-    assert tile([]) == ("нет", "ok")
+    assert tile([]) == ("не найдены", "muted")
     assert tile([Check(sign_in.group, sign_in.title, Status.FAIL)]) == ("возможны: 1", "warn")
     assert tile([Check(policy.group, policy.title, Status.FAIL)]) == ("до 60 тыс. ₽", "fail")
 
@@ -437,8 +437,10 @@ def test_batch_html_counts_152fz_problems_only_in_its_column(tmp_path):
         Check("Безопасность сайта", "Политика безопасности контента (CSP)", Status.WARN, "Нет."),
     ]
     html = write_batch_html([report], [], tmp_path / "a.html").read_text(encoding="utf-8")
-    assert "✗" not in html and 'class="st-warn"' not in html
-    assert 'class="st-ok"' in html
+    # The legend above the table shows every mark; only the rows count.
+    rows = html.split("<tbody>", 1)[1]
+    assert "✗" not in rows and 'class="st-warn"' not in rows
+    assert 'class="st-ok"' in rows
     report.checks.append(
         Check(GROUP_152, "Политика обработки персональных данных", Status.FAIL, "Нет.")
     )
@@ -452,8 +454,9 @@ def test_batch_html_does_not_call_an_unchecked_152fz_section_fine(tmp_path):
         Check(GROUP_152, "Политика обработки персональных данных", Status.UNKNOWN, "Не проверено.")
     ]
     html = write_batch_html([report], [], tmp_path / "c.html").read_text(encoding="utf-8")
-    assert 'class="st-ok"' not in html
-    assert "не проверено" in html
+    rows = html.split("<tbody>", 1)[1]
+    assert 'class="st-ok"' not in rows
+    assert "не проверено" in rows
 
 
 def test_batch_summary_marks_an_incomplete_grade(tmp_path):

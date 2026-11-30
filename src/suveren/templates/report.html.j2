@@ -3,6 +3,10 @@
 {% block title %}{{ brand.name if brand else 'Suveren' }} — {{ report.target }}{% endblock %}
 {% block content %}
 {% set fines = report.fines %}
+{# Aggregate skipped checks once so the "403 / timeout" boilerplate is not repeated per finding. #}
+{% set unknown_all = [] %}
+{% for g, items in report.check_groups %}{% for c in items if c.status.value == "unknown" %}{% set _ = unknown_all.append(c) %}{% endfor %}{% endfor %}
+{% set dedup_unknown = unknown_all | length >= 3 %}
 {% macro render_group(group, items, index) %}
 {% set fines = report.fines %}
   <h2 id="checks-{{ index }}">{{ group }}</h2>
@@ -14,19 +18,19 @@
     {% else %}
     <summary>Безусловных штрафов нет · возможны в зависимости от обстоятельств: {{ fines.items | length }}</summary>
     {% endif %}
-    <div class="table-wrap">
+    <div class="table-wrap cards-on-mobile">
     <table>
       <thead><tr><th>Нарушение</th><th>Статья</th><th>Юрлицо</th><th>МСП</th><th>ИП</th><th>Должностное лицо</th><th>Повторно, юрлицо</th></tr></thead>
       <tbody>
       {% for i in fines.items %}
         <tr{% if not i.counted %} class="possible"{% endif %}>
-          <td>{{ i.title }}{% if i.note %}<br><small>{{ i.note }}</small>{% endif %}{% if not i.counted %}<br><small>условный: не входит в сумму</small>{% endif %}</td>
-          <td><a href="{{ i.fine.url }}" target="_blank" rel="noopener">{{ i.fine.article }}</a></td>
-          <td>{{ i.fine.legal | span }}</td>
-          <td>{{ i.fine.small_business | span }}</td>
-          <td>{{ i.fine.sole_trader | span }}</td>
-          <td>{{ i.fine.official | span }}</td>
-          <td>{% if i.fine.repeat_legal %}{{ i.fine.repeat_legal | span }} ({{ i.fine.repeat_article }}){% else %}—{% endif %}</td>
+          <td data-label="Нарушение">{{ i.title }}{% if i.note %}<br><small>{{ i.note }}</small>{% endif %}{% if not i.counted %}<br><small>условный: не входит в сумму</small>{% endif %}</td>
+          <td data-label="Статья"><a href="{{ i.fine.url }}" target="_blank" rel="noopener">{{ i.fine.article }}</a></td>
+          <td data-label="Юрлицо">{{ i.fine.legal | span }}</td>
+          <td data-label="МСП">{{ i.fine.small_business | span }}</td>
+          <td data-label="ИП">{{ i.fine.sole_trader | span }}</td>
+          <td data-label="Должностное лицо">{{ i.fine.official | span }}</td>
+          <td data-label="Повторно, юрлицо">{% if i.fine.repeat_legal %}{{ i.fine.repeat_legal | span }} ({{ i.fine.repeat_article }}){% else %}—{% endif %}</td>
         </tr>
       {% endfor %}
       </tbody>
@@ -42,21 +46,21 @@
   <div class="card checks">
     {% for c in items if c.status.value != "ok" %}
     {% set flow_row = c.id == "SUV-PD-010" and has_flow %}
-    <div class="check"{% if c.id %} id="{{ c.id }}"{% endif %}>
+    <div class="check" data-st="{{ c.status.value }}"{% if c.id %} id="{{ c.id }}"{% endif %}>
       <span class="icon st-{{ c.status.value }}" title="{{ c.status.ru }}"><span>{{ c.status.icon }}</span></span>
-      <h3>{{ c.title }}{% if c.id %} <span class="cid">{{ c.id }}</span>{% endif %}</h3>
+      <h3>{{ c.title }}{% if c.id %} <a class="cid" href="#{{ c.id }}">{{ c.id }}</a>{% endif %} <span class="badge badge-sm st-{{ c.status.value }}"><span>{{ c.status.ru }}</span></span></h3>
       {% if flow_row %}<p>Страны и сервисы, которым уходят IP и cookies посетителя, — в таблице ниже.</p>
       {% elif c.details %}<p>{{ c.details | linkify }}{% if c.link | web_url %} <a href="{{ c.link | web_url }}" target="_blank" rel="noopener">открыть</a>{% endif %}</p>{% endif %}
       {% if c.accepted %}<p class="accepted">Принято до {{ c.accepted.until | ru_date }} ({{ c.accepted.author }}): {{ c.accepted.reason }}</p>{% endif %}
-      {% if c.recommendation and c.status.value != "ok" and not (flow_row and xborder) %}<p class="fix">{{ c.recommendation | linkify }}</p>{% endif %}
+      {% if c.recommendation and c.status.value != "ok" and not (flow_row and xborder) and not (dedup_unknown and c.status.value == "unknown") %}<p class="fix">{{ c.recommendation | linkify }}</p>{% endif %}
       {% if c.law %}<p class="law">Основание: {% if c.law_url %}<a href="{{ c.law_url }}" target="_blank" rel="noopener">{{ c.law }}</a>{% else %}{{ c.law }}{% endif %}</p>{% endif %}
       {% if c.evidence %}<details class="evidence"><summary>Доказательство</summary><dl>{% for e in c.evidence %}<dt>{{ e.what }}</dt><dd>{% if e.value %}<code>{{ e.value }}</code>{% else %}нет{% endif %}</dd>{% endfor %}</dl></details>{% endif %}
     </div>
     {% endfor %}
     {% set passed = items | selectattr("status.value", "equalto", "ok") | list %}
     {% if passed %}
-    <details class="passed">
-      <summary><span class="st-ok">✓</span> {% if passed | length < items | length %}Ещё в порядке: {{ passed | length }}{% else %}Всё в порядке · проверок: {{ passed | length }}{% endif %}</summary>
+    <details class="passed" data-st="ok">
+      <summary><span class="st-ok">✓</span> {% if passed | length < items | length %}Ещё {{ passed | length }} {{ passed | length | plural("проверка", "проверки", "проверок") }} — в порядке{% else %}Всё в порядке · проверок: {{ passed | length }}{% endif %}</summary>
       <ul>
         {% for c in passed %}<li{% if c.id %} id="{{ c.id }}"{% endif %}><b>{{ c.title }}</b> — {{ c.details | linkify }}{% if c.link | web_url %} <a href="{{ c.link | web_url }}" target="_blank" rel="noopener">открыть</a>{% endif %}</li>{% endfor %}
       </ul>
@@ -68,7 +72,7 @@
   {% set most = flow | map(attribute="services") | map("length") | max %}
   <div class="card flow">
     <h3>Куда уходят данные посетителя</h3>
-    <p class="muted-sum">Каждый, кто открывает сайт, передаёт свой IP-адрес и cookies этим сервисам. Страна — юрисдикция владельца сервиса или сети, где стоит сервер.</p>
+    <p class="muted-sum">Каждый, кто открывает сайт, передаёт свой IP-адрес и cookies этим сервисам. Страна — юрисдикция владельца сервиса или сети, где стоит сервер. Сюда входят только сервисы, получающие данные посетителей; инфраструктура (DNS, удостоверяющий центр) — в разделе «Все найденные сервисы», поэтому доли здесь и в «Независимости» могут отличаться.</p>
     {% for row in flow %}
     <div class="flow-row{% if row.foreign %} foreign{% endif %}">
       <span class="flow-name">{{ row.name }}</span>
@@ -93,20 +97,20 @@
   {% endif %}
 {% endmacro %}
   <header class="top">
-    {% if brand %}<span class="brand">{% if brand.logo %}<img class="brand-logo" src="{{ brand.logo }}" alt="">{% endif %}{{ brand.name }}</span>{% else %}{{ wordmark() }}{% endif %}
+    {% if brand %}<span class="brand">{% if brand.logo %}<img class="brand-logo" src="{{ brand.logo }}" alt="">{% endif %}{{ brand.name }}</span>{% else %}{{ wordmark('проверка сайта') }}{% endif %}
     <span class="meta">
-      {{ report.started_at | msk }} · {{ "%.1f" | format(report.duration) }} с
+      {{ report.started_at | msk }} · проверка {{ "%.1f" | format(report.duration) }} с
     </span>
   </header>
   <h1>{{ report.target }}</h1>
 
-  <section class="card summary">
+  <section class="card summary" id="summary">
     <div class="grades">
       <div class="g">
         <div class="grade grade-{{ overall.grade }}{% if overall.label|length > 1 %} grade-partial{% endif %}"{% if overall.label|length > 1 %} title="Оценка неполная: часть проверок не удалась"{% endif %}>{{ overall.label }}</div>
         <div><div class="g-title">Общая оценка</div><div class="g-sub">{{ overall.score }} из 100 · {{ overall.scope }}</div></div>
       </div>
-      <div class="g">
+      <div class="g g-secondary">
         <div class="grade grade-{{ report.grade }} grade-num">{{ report.score }}</div>
         <div class="g-body"><div class="g-title">Независимость</div><div class="g-sub">из 100 · иностранных сервисов {{ report.foreign_count }}, российских {{ report.domestic_count }}</div>
       {% if bars %}
@@ -120,6 +124,14 @@
         </div>
       </div>
     </div>
+    {% set n_act = actions | length if actions else 0 %}
+    {% set act_word = n_act | plural("шаг", "шага", "шагов") %}
+    <p class="verdict">
+      {% if n_act %}<b>{{ n_act }} {{ act_word }} в первую очередь</b> — список ниже.{% else %}<b>Серьёзных проблем не найдено.</b>{% endif %}
+    </p>
+    {% if overall.label|length > 1 %}
+    <p class="note warn"><b>Оценка ограничена:</b> часть проверок не удалась (например, сайт закрыт от ботов). Пропущенные проверки перечислены ниже; запустите проверку в режиме браузера, чтобы увидеть их.</p>
+    {% endif %}
   </section>
 
   <div class="tiles">
@@ -129,8 +141,17 @@
   </div>
 
   <nav class="toc" aria-label="Разделы отчёта">
-    {% for n in nav %}<a href="{{ n.href }}">{{ n.title }}{% if n.fail %} <b class="c-fail">{{ n.fail }}</b>{% endif %}{% if n.warn %} <b class="c-warn">{{ n.warn }}</b>{% endif %}</a>{% endfor %}
+    {% for n in nav %}<a href="{{ n.href }}">{{ n.title }}{% if n.fail %} <b class="c-fail" title="проблемы: {{ n.fail }}">{{ n.fail }}</b>{% endif %}{% if n.warn %} <b class="c-warn" title="требуют внимания: {{ n.warn }}">{{ n.warn }}</b>{% endif %}</a>{% endfor %}
   </nav>
+  <div class="filters" role="group" aria-label="Фильтр находок по важности">
+    <span class="filters-label">Показать:</span>
+    <input type="radio" name="flt" id="flt-all" checked><label for="flt-all">Все</label>
+    <input type="radio" name="flt" id="flt-attention"><label for="flt-attention">Требуют внимания</label>
+    <input type="radio" name="flt" id="flt-unknown"><label for="flt-unknown">Не проверено</label>
+    <input type="radio" name="flt" id="flt-ok"><label for="flt-ok">В порядке</label>
+    <span class="sep" aria-hidden="true"></span>
+    <input type="checkbox" id="expand-all"><label for="expand-all">Раскрыть всё</label>
+  </div>
 
   {% if report.plugins %}
   <p class="card plugins-note"><b>Отчёт с плагинами:</b> {% for p in report.plugins %}{{ p.name }} ({{ p.source }}){% if not loop.last %}, {% endif %}{% endfor %}. Их проверки написаны не авторами Suveren и выполнялись на компьютере проверяющего; за их результаты Suveren не отвечает.</p>
@@ -155,11 +176,21 @@
   <h2 id="todo">Что сделать в первую очередь</h2>
   <ol class="card actions">
     {% for a in actions %}
-    <li class="sev-{{ a.severity.label }}"><span>{{ a.action | linkify }}</span><small>{% if a.anchor %}<a href="#{{ a.anchor }}">{{ a.reason }}</a>{% else %}{{ a.reason }}{% endif %}</small></li>
+    <li class="sev-{{ a.severity.label }}"><span>{{ a.action | linkify }}</span><small><span class="badge badge-sm sev-{{ a.severity.label }}"><span>{{ a.severity.ru }}</span></span> {% if a.anchor %}<a href="#{{ a.anchor }}">{{ a.reason }}</a>{% else %}{{ a.reason }}{% endif %}</small></li>
     {% endfor %}
   </ol>
   {% endif %}
 
+  {% if dedup_unknown %}
+  <div class="card note warn">
+    <b>Проверка неполная: {{ unknown_all | length }} {{ unknown_all | length | plural("проверку", "проверки", "проверок") }} выполнить не удалось.</b>
+    {% if unknown_all[0].recommendation %}<p class="fix">{{ unknown_all[0].recommendation | linkify }}</p>{% endif %}
+    <details class="move">
+      <summary>Какие проверки пропущены</summary>
+      <ul>{% for c in unknown_all %}<li>{% if c.id %}<a class="cid" href="#{{ c.id }}">{{ c.id }}</a> {% endif %}{{ c.title }}</li>{% endfor %}</ul>
+    </details>
+  </div>
+  {% endif %}
 
   {% for group, items in report.check_groups if group.startswith("Сценарии") %}
 {{ render_group(group, items, 0) }}
@@ -169,7 +200,7 @@
   {% set seen = namespace(ids=[]) %}
   {% for f in report.sorted_findings() %}
   {% set rid = "risk-" ~ f.category.value %}
-  <article class="card finding sev-{{ f.severity.label }}"{% if rid not in seen.ids %} id="{{ rid }}"{% endif %}>
+  <article class="card finding sev-{{ f.severity.label }}" data-st="warn"{% if rid not in seen.ids %} id="{{ rid }}"{% endif %}>
   {% set seen.ids = seen.ids + [rid] %}
     <div class="head">
       <span class="badge"><span>{{ f.severity.ru }}</span></span>
@@ -197,17 +228,17 @@
   {% if plan %}
   <h2 id="plan">План переезда</h2>
   <p class="muted-note">Сначала — то, что опаснее и проще перенести. Стоимость ориентировочная: цены провайдеров меняются.</p>
-  <div class="card table-wrap">
+  <div class="card table-wrap cards-on-mobile">
     <table>
       <thead><tr><th>#</th><th>Что перенести</th><th>Риск</th><th>Сложность</th><th>Куда</th></tr></thead>
       <tbody>
       {% for m in plan %}
         <tr>
           <td>{{ loop.index }}</td>
-          <td><a href="#risk-{{ m.category.value }}">{{ m.category.title }}</a><br><small>{{ m.services | join(", ") }}</small></td>
-          <td><span class="badge sev-{{ m.severity.label }}"><span>{{ m.severity.ru }}</span></span></td>
-          <td>{{ m.difficulty_ru }}<br><small>{{ m.cost }}</small></td>
-          <td>{{ m.alternatives[:3] | join(", ") }}</td>
+          <td data-label="Что перенести"><a href="#risk-{{ m.category.value }}">{{ m.category.title }}</a><br><small>{{ m.services | join(", ") }}</small></td>
+          <td data-label="Риск"><span class="badge sev-{{ m.severity.label }}"><span>{{ m.severity.ru }}</span></span></td>
+          <td data-label="Сложность">{{ m.difficulty_ru }}<br><small>{{ m.cost }}</small></td>
+          <td data-label="Куда">{{ m.alternatives[:3] | join(", ") }}</td>
         </tr>
       {% endfor %}
       </tbody>
@@ -216,7 +247,7 @@
   {% endif %}
 
   <h2 id="services">Все найденные сервисы</h2>
-  <div class="card table-wrap">
+  <div class="card table-wrap cards-on-mobile">
     <table>
       <thead><tr><th>Сервис</th><th>Страна</th><th>Где найдено</th><th>Риск</th></tr></thead>
       <tbody>
@@ -225,9 +256,9 @@
         {% for d in deps %}
         <tr>
           <td>{{ d.service }}</td>
-          <td class="country">{% if d.located and d.located != d.country %}сеть: {{ d.country_ru }}<br>сервер: {{ d.located_ru }}{% else %}{{ d.country_ru }}{% endif %}{% if d.note and d.foreign is sameas false %}<br><small>{{ d.note }}</small>{% endif %}</td>
-          <td class="evidence">{{ d.evidence }}</td>
-          <td>
+          <td class="country" data-label="Страна">{% if d.located and d.located != d.country %}сеть: {{ d.country_ru }}<br>сервер: {{ d.located_ru }}{% else %}{{ d.country_ru }}{% endif %}{% if d.note and d.foreign is sameas false %}<br><small>{{ d.note }}</small>{% endif %}</td>
+          <td class="evidence" data-label="Где найдено">{{ d.evidence }}</td>
+          <td data-label="Риск">
             {# The risk the dependency card above gives (lowered when part is in Russia). #}
             {% set sev = risk.get(d.category, d.severity) %}
             {% if d.foreign %}<span class="badge sev-{{ sev.label }}"><span>{{ sev.ru }}</span></span>

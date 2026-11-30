@@ -5,44 +5,57 @@
   <header class="top">
     {% if brand %}<span class="brand">{% if brand.logo %}<img class="brand-logo" src="{{ brand.logo }}" alt="">{% endif %}{{ brand.name }}</span>{% else %}{{ wordmark('проверка компании') }}{% endif %}
     <span class="meta">
-      {{ report.started_at | msk }} · {{ "%.1f" | format(report.duration) }} с
+      {{ report.started_at | msk }} · проверка {{ "%.1f" | format(report.duration) }} с
     </span>
   </header>
   <h1>{{ report.title }}</h1>
 
   {% set rec = report.egrul %}
+  {% set bad = report.checks | selectattr("status.value", "in", ["warn", "fail"]) | list %}
+  {% set unk = report.checks | selectattr("status.value", "equalto", "unknown") | list %}
+  {% set sanc = report.checks | selectattr("id", "equalto", "SUV-CO-003") | first %}
+  <p class="card verdict">
+    {% if rec %}{% if rec.active %}<b>Действующая организация.</b>{% else %}<b>Прекратила деятельность.</b>{% endif %}{% endif %}
+    {% if report.hits %} В санкционных списках {{ report.hits | length | plural("найдена", "найдены", "найдено") }} {{ report.hits | length }} {{ report.hits | length | plural("похожая запись", "похожие записи", "похожих записей") }} — это могут быть другие юрлица, проверьте вручную ниже.{% elif sanc and sanc.status.value == "ok" %} В санкционных списках не найдена.{% else %} Санкционные списки проверены не полностью.{% endif %}
+    {% if bad | length %} {{ bad | length }} {{ bad | length | plural("проверка требует", "проверки требуют", "проверок требуют") }} внимания.{% endif %}
+    {% if unk | length %} {{ unk | length }} {{ unk | length | plural("проверку", "проверки", "проверок") }} выполнить не удалось.{% endif %}
+  </p>
+
+  <nav class="toc" aria-label="Разделы отчёта">
+    <a href="#req">Реквизиты</a>
+    <a href="#results">Результаты{% if bad | length %} <b class="c-warn">{{ bad | length }}</b>{% endif %}</a>
+    {% if report.hits %}<a href="#hits">Совпадения в списках <b class="c-warn">{{ report.hits | length }}</b></a>{% endif %}
+    {% if report.notes %}<a href="#notes">Замечания</a>{% endif %}
+  </nav>
+
+  <h2 id="req">Реквизиты</h2>
   <section class="card">
-    <table>
+    <table class="kv">
       <tbody>
         {% if rec %}
         <tr><th>Полное наименование</th><td>{{ rec.name_full }}</td></tr>
-        <tr><th>ИНН / ОГРН</th><td>{{ rec.inn or "—" }} / {{ rec.ogrn or "—" }}{% if rec.kpp %} · КПП {{ rec.kpp }}{% endif %}</td></tr>
+        <tr><th>ИНН</th><td class="nowrap">{{ rec.inn or "—" }}</td></tr>
+        <tr><th>ОГРН</th><td class="nowrap">{{ rec.ogrn or "—" }}</td></tr>
+        {% if rec.kpp %}<tr><th>КПП</th><td class="nowrap">{{ rec.kpp }}</td></tr>{% endif %}
         <tr><th>Дата регистрации</th><td>{{ rec.registered.strftime("%d.%m.%Y") if rec.registered else "—" }}</td></tr>
-        <tr><th>Статус</th><td>{% if rec.active %}действующая{% else %}прекратила деятельность {{ rec.terminated.strftime("%d.%m.%Y") }}{% endif %}</td></tr>
+        <tr><th>Статус</th><td>{% if rec.active %}<span class="badge sev-ok"><span>действующая</span></span>{% else %}<span class="badge sev-high"><span>прекратила деятельность {{ rec.terminated.strftime("%d.%m.%Y") }}</span></span>{% endif %}</td></tr>
         {% if rec.head %}<tr><th>Руководитель</th><td>{{ rec.head }}</td></tr>{% endif %}
         {% if rec.region %}<tr><th>Регион</th><td>{{ rec.region }}</td></tr>{% endif %}
         {% else %}
         <tr><th>Запрос</th><td>{{ report.query }}</td></tr>
-        <tr><th>ИНН</th><td>{{ report.inn or "не найден" }}</td></tr>
+        <tr><th>ИНН</th><td class="nowrap">{{ report.inn or "не найден" }}</td></tr>
         {% endif %}
         {% if report.domain %}<tr><th>Сайт</th><td>{{ report.domain }}{% if report.whois_org %} · в WHOIS: {{ report.whois_org }}{% endif %}</td></tr>{% endif %}
       </tbody>
     </table>
   </section>
 
-  {% if report.notes %}
-  <h2>Замечания</h2>
-  {% for note in report.notes %}
-  <p class="card note">{{ note }}</p>
-  {% endfor %}
-  {% endif %}
-
-  <h2>Результаты</h2>
+  <h2 id="results">Результаты</h2>
   <div class="card checks">
     {% for c in report.checks %}
-    <div class="check">
+    <div class="check" data-st="{{ c.status.value }}"{% if c.id %} id="{{ c.id }}"{% endif %}>
       <span class="icon st-{{ c.status.value }}" title="{{ c.status.ru }}"><span>{{ c.status.icon }}</span></span>
-      <h3>{{ c.title }}{% if c.id %} <span class="cid">{{ c.id }}</span>{% endif %}</h3>
+      <h3>{{ c.title }}{% if c.id %} <a class="cid" href="#{{ c.id }}">{{ c.id }}</a>{% endif %} <span class="badge badge-sm st-{{ c.status.value }}"><span>{{ c.status.ru }}</span></span></h3>
       {% if c.details %}<p>{{ c.details }}{% if c.link | web_url %} <a href="{{ c.link | web_url }}" target="_blank" rel="noopener">открыть</a>{% endif %}</p>{% endif %}
       {% if c.recommendation and c.status.value != "ok" %}<p class="fix">{{ c.recommendation }}</p>{% endif %}
       {% set where = c.evidence | selectattr("what", "equalto", "Источник") | map(attribute="value") | list %}
@@ -53,22 +66,30 @@
   </div>
 
   {% if report.hits %}
-  <h2>Совпадения в санкционных списках</h2>
-  <div class="card table-wrap">
+  <h2 id="hits">Совпадения в санкционных списках</h2>
+  <p class="muted-note">Совпадение по названию не означает, что это та же компания: сверьте ИНН/ОГРН и страну. Записи ниже — кандидаты для ручной проверки.</p>
+  <div class="card table-wrap cards-on-mobile">
     <table>
       <thead><tr><th>Список</th><th>Запись</th><th>Как найдено</th><th>Программы</th></tr></thead>
       <tbody>
       {% for h in report.hits %}
         <tr>
-          <td>{{ sources[h.entry.source] }}<br><span class="evidence">{{ h.entry.ref }}</span></td>
-          <td>{{ h.entry.names[0] }}</td>
-          <td>{{ h.how_ru }}<br><span class="evidence">{{ h.matched }}</span></td>
-          <td class="evidence">{{ h.entry.programs }}</td>
+          <td data-label="Список">{{ sources[h.entry.source] }}<br><span class="evidence">{{ h.entry.ref }}</span></td>
+          <td data-label="Запись">{{ h.entry.names[0] }}</td>
+          <td data-label="Как найдено">{{ h.how_ru }}<br><span class="evidence">{{ h.matched }}</span></td>
+          <td class="evidence" data-label="Программы">{{ h.entry.programs }}</td>
         </tr>
       {% endfor %}
       </tbody>
     </table>
   </div>
+  {% endif %}
+
+  {% if report.notes %}
+  <h2 id="notes">Замечания</h2>
+  {% for note in report.notes %}
+  <p class="card note">{{ note }}</p>
+  {% endfor %}
   {% endif %}
 
   <footer>
