@@ -333,6 +333,9 @@ def issuer_org(cert: dict[str, Any]) -> str | None:
 # --- Network -----------------------------------------------------------------------
 
 
+APEX_PAUSE = 1.0  # seconds before the site's own NS, MX or A is asked again
+
+
 class Collector:
     def __init__(self, resolver: DnsResolver, client: httpx.AsyncClient, timeout: float) -> None:
         self.resolver = resolver
@@ -412,20 +415,30 @@ class Collector:
         found = await asyncio.gather(*(self._host_infos(h) for h in hosts))
         return [info for infos in found for info in infos]
 
+    async def _apex(self, name: str, rtype: str) -> list[str]:
+        """NS, MX and A of the site, asked once more after a lost answer: in a batch the
+        first sites started together lost all three through Yandex DoT (prerelease run
+        2026-11-30), and the report lost its DNS, mail and hosting with them."""
+        try:
+            return await self.resolver.resolve(name, rtype)
+        except DnsLookupError:
+            await asyncio.sleep(APEX_PAUSE)
+            return await self.resolver.resolve(name, rtype)
+
     async def ns(self, domain: str) -> list[HostInfo]:
-        records = await self.resolver.resolve(domain, "NS")
+        records = await self._apex(domain, "NS")
         return await self._hosts(sorted({r.rstrip(".").lower() for r in records})[:MAX_HOSTS])
 
     async def mx(self, domain: str) -> list[HostInfo]:
-        return await self._hosts(parse_mx(await self.resolver.resolve(domain, "MX"))[:MAX_HOSTS])
+        return await self._hosts(parse_mx(await self._apex(domain, "MX"))[:MAX_HOSTS])
 
     async def web(self, host: str) -> list[NetInfo]:
         """The site's servers by IPv4 and IPv6: a site in Russia by A and abroad by AAAA
         sends every visitor with IPv6, and their form data, abroad (PD-007)."""
-        ips = await self.resolver.resolve(host, "A")
+        ips = await self._apex(host, "A")
         if not ips and not host.startswith("www."):
             host = f"www.{host}"
-            ips = await self.resolver.resolve(host, "A")
+            ips = await self._apex(host, "A")
         try:
             ips6 = await self.resolver.resolve(host, "AAAA")
         except DnsLookupError:

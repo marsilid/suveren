@@ -2497,7 +2497,16 @@ async def _run_case(case: Case) -> dict[str, Check]:
     facts = Facts(
         host,
         host,
-        web=[NetInfo("192.0.2.10", 64500, case.hosting[0], case.hosting[1], case.located)]
+        # hosting ("", ""): the network's owner is unknown, as when Team Cymru is silent.
+        web=[
+            NetInfo(
+                "192.0.2.10",
+                64500 if case.hosting[0] else None,
+                case.hosting[0] or None,
+                case.hosting[1] or None,
+                case.located,
+            )
+        ]
         + (
             [NetInfo(case.hosting6[0], 64501, case.hosting6[1], case.hosting6[2])]
             if case.hosting6

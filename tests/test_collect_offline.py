@@ -299,3 +299,26 @@ def test_home_page_packed_unknown_way_is_unseen_not_misread(offline, monkeypatch
     assert facts.html == "" and facts.page_status == 200
     assert "сжатую методом zstd" in facts.page_problem
     assert facts.headers["x-frame-options"] == "DENY"  # the headers are the site's own
+
+
+def test_a_lost_answer_for_the_sites_own_records_is_asked_again(monkeypatch):
+    """Prerelease run 2026-11-30: four sites started together lost NS, MX and A at once."""
+    import asyncio
+
+    from suveren import collect as collect_module
+    from suveren.collect import Collector
+    from suveren.dnsutil import DnsLookupError
+
+    monkeypatch.setattr(collect_module, "APEX_PAUSE", 0)
+    asked: list[tuple[str, str]] = []
+
+    class Flaky:
+        async def resolve(self, name, rtype):
+            asked.append((name, rtype))
+            if asked.count((name, rtype)) == 1:
+                raise DnsLookupError("DNS не ответил вовремя")
+            return ["10 mx.example.ru."] if rtype == "MX" else []
+
+    c = Collector(Flaky(), None, 1.0)  # type: ignore[arg-type]
+    assert asyncio.run(c._apex("example.ru", "MX")) == ["10 mx.example.ru."]
+    assert asked == [("example.ru", "MX"), ("example.ru", "MX")]

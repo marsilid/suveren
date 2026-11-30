@@ -231,7 +231,9 @@ def find_dependencies(facts: Facts) -> tuple[list[Dependency], list[str]]:
             # AWS serves CloudFront from its hosting AS: only the answer tells them apart.
             # As "hosting", aviasales.ru got "database abroad" (SUV-PD-007) and 6 млн ₽.
             service, evidence = edge[1], f"{evidence}, заголовок {edge[2]}"
-        if service is None and not own_network(net, facts.domain):
+        # Only when the network's owner is unknown: hh.ru, 2gis.ru and tbank.ru answer
+        # "Server: ddos-guard"/"qrator" from their own networks, which say more.
+        if service is None and net.asn is None and not net.as_name:
             shield = _shield(facts.headers)
             if shield:
                 service, evidence = shield[0], f"{evidence}, заголовок server: {shield[1]}"

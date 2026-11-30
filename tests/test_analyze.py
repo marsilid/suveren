@@ -266,3 +266,8 @@ def test_qrator_server_header_makes_an_unknown_network_a_cdn():
     assert "server: QRATOR" in dep.evidence
     plain = analyze(make_facts(web=[NetInfo("192.0.2.46")], headers={"server": "nginx"}))
     assert any(d.category is Category.HOSTING for d in plain.dependencies)
+    # A known network says more than the header (hh.ru: its own AS behind DDoS-Guard).
+    own = NetInfo("192.0.2.47", 64500, "Limited Liability Company HeadHunter", "RU")
+    known = analyze(make_facts(web=[own], headers={"server": "ddos-guard"}))
+    assert not any(d.service == "DDoS-Guard" for d in known.dependencies)
+    assert any(d.category is Category.HOSTING for d in known.dependencies)
