@@ -198,8 +198,13 @@ def summary_tiles(report: Report) -> list[dict[str, str]]:
     tiles.append(
         {
             "label": "Штрафы по КоАП",
-            "value": f"до {rub(fines.total('legal'))}" if fines and fines.counted else "нет",
-            "tone": "fail" if fines and fines.counted else "ok",
+            # Conditional fines are not "none": they depend on facts unseen from outside.
+            "value": f"до {rub(fines.total('legal'))}"
+            if fines and fines.counted
+            else f"возможны: {len(fines.listed)}"
+            if fines
+            else "нет",
+            "tone": "fail" if fines and fines.counted else "warn" if fines else "ok",
             "href": pd,
         }
     )
