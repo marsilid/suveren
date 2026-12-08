@@ -3,7 +3,7 @@
 Since 1 December 2023 a Russian site owner who lets users in only after sign-in must
 authorise users located in Russia by a Russian phone number, Gosuslugi (ЕСИА), the
 Unified Biometric System or another system owned by Russians (VK ID, Yandex ID,
-Sber ID, T-ID...). Checked 2026-10-17:
+Sber ID, T-ID...). Checked 2026-10-17, again 2026-12-08 (unchanged):
 - 149-ФЗ, ст. 8 ч. 10 (added by 406-ФЗ of 31.07.2023, in force since 01.12.2023):
   https://www.consultant.ru/document/cons_doc_LAW_61798/78b773a28f3ad19eb234697b20ab1d48c09f748a/
 - КоАП, ст. 13.55 (added by 199-ФЗ of 26.06.2026, in force since 07.07.2026), fines of
