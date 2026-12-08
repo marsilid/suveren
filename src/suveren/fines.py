@@ -1,7 +1,7 @@
 """Fines for what the checks found: an estimate of the maximum risk, not legal advice.
 
-Amounts are from the Code of Administrative Offences (КоАП), checked 2026-10-17
-against the consolidated text as amended on 04.08.2026:
+Amounts are from the Code of Administrative Offences (КоАП), checked 2026-10-17 and
+again 2026-12-08 (unchanged) against the consolidated text as amended on 04.08.2026:
 - ст. 13.11 (personal data):
   https://www.consultant.ru/document/cons_doc_LAW_34661/1f421640c6775ff67079ebde06a7d2f6d17b96db/
 - ст. 13.55 (sign-in through foreign services, in force since 07.07.2026):
@@ -9,7 +9,7 @@ against the consolidated text as amended on 04.08.2026:
 - note to ст. 2.4: a sole trader (ИП) is fined as an official unless the article
   names sole traders separately:
   https://www.consultant.ru/document/cons_doc_LAW_34661/de33c73dc4e364406642dc44f280f59154201a2e/
-- notes to ст. 13.11 (checked 2026-10-20): under parts 1.1 and 8–18 a sole trader is
+- notes to ст. 13.11 (checked 2026-10-20 and 2026-12-08): under parts 1.1 and 8–18 a sole trader is
   fined as a legal entity (note 1); in parts 10–18 an "official" is one of a state
   body or a non-profit only (note 2).
 
@@ -46,7 +46,7 @@ MODEL_NOTES = (
     "(ст. 2.9 КоАП).",
     "Срок давности и то, было ли нарушение раньше, оценка не учитывает.",
 )
-CHECKED = "2026-10-17"
+CHECKED = "2026-12-08"
 
 Range = tuple[int, int]
 
