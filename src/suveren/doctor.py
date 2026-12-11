@@ -32,7 +32,7 @@ from suveren.geoip import month_urls
 from suveren.registries import egrul_search, rkn_operator
 from suveren.ruregistries import FEDSFM_URL
 from suveren.sanctions import SOURCES
-from suveren.subdomains import CRTSH_URL, clean_names, parse_crtsh
+from suveren.subdomains import CRTSH_URL, _certspotter, clean_names, parse_crtsh
 from suveren.vulns import RETIRE_URL
 
 PROBE_INN = "7707083893"  # ПАО Сбербанк: present in every registry and sanctions list
@@ -84,6 +84,34 @@ async def _reachable(client: httpx.AsyncClient, url: str) -> str:
     return "доступен"
 
 
+async def _ct_logs(client: httpx.AsyncClient, timeout: float) -> str:
+    """crt.sh, and Cert Spotter when crt.sh is overloaded: the scan itself does the same.
+
+    crt.sh often answers 502 for a while. A user is not hurt while the second log works,
+    so only a failure of both is broken.
+    """
+    try:
+        resp = await client.get(
+            CRTSH_URL,
+            params={"q": "%.example.com", "output": "json"},
+            timeout=httpx.Timeout(timeout, read=60.0),
+        )
+        resp.raise_for_status()
+        names = clean_names(parse_crtsh(resp.json()), "example.com")
+        if not names:
+            raise ModuleError("пустой ответ для example.com")
+        return f"поддоменов example.com: {len(names)}"
+    except (httpx.HTTPError, *TIMEOUTS) as exc:
+        reason = describe(exc)
+        try:
+            names = clean_names(await _certspotter(client, "example.com"), "example.com")
+        except (httpx.HTTPError, ValueError, *TIMEOUTS) as second:
+            raise ModuleError(f"crt.sh: {reason}; Cert Spotter: {describe(second)}") from second
+        if not names:
+            raise ModuleError(f"crt.sh: {reason}; Cert Spotter: пустой ответ") from exc
+        return f"crt.sh не ответил ({reason}); Cert Spotter: поддоменов {len(names)}"
+
+
 async def run_doctor(timeout: float = 20.0, *, abroad: bool = False) -> list[Probe]:
     async with make_client(timeout) as client:
         resolver, note = await create_resolver("auto", timeout, client)
@@ -127,16 +155,7 @@ async def run_doctor(timeout: float = 20.0, *, abroad: bool = False) -> list[Pro
             return f"№ {op.reg_number}"
 
         async def crtsh() -> str:
-            resp = await client.get(
-                CRTSH_URL,
-                params={"q": "%.example.com", "output": "json"},
-                timeout=httpx.Timeout(timeout, read=60.0),
-            )
-            resp.raise_for_status()
-            names = clean_names(parse_crtsh(resp.json()), "example.com")
-            if not names:
-                raise ModuleError("пустой ответ для example.com")
-            return f"поддоменов example.com: {len(names)}"
+            return await _ct_logs(client, timeout)
 
         async def blocklist() -> str:
             return await _reachable(client, BLOCK_SOURCE + DOMAINS)
