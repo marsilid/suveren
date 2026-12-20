@@ -5,4 +5,6 @@
 pyinstaller
 build
 hatchling
+# Hatchling needs this when pip installs the checkout with -e and no build isolation.
+editables
 cyclonedx-bom

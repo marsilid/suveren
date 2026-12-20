@@ -62,6 +62,7 @@ def test_backend_lock_is_an_exact_subset_of_the_release_lock():
     build_text = build.read_text("utf-8")
     blocks = re.findall(r"^([a-z0-9_-]+==[^\n]*\n(?:    --hash=[^\n]*\n)+)", build_text, re.M)
     assert set(_pins(build)) == {
+        "editables",
         "hatchling",
         "packaging",
         "pathspec",
