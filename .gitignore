@@ -1,18 +1,37 @@
 __pycache__/
 *.py[cod]
-.venv/
+.venv*/
 venv/
 build/
 dist/
 *.egg-info/
 .pytest_cache/
 .ruff_cache/
+.mypy_cache/
+.hypothesis/
 .coverage
 htmlcov/
 
 # Scan output: may contain data about third-party infrastructure
 reports/
 *.json
+
+# Local Windows builds and report/patch bundles copied to the repository root.
+# Keep HTML fixtures and documentation in their own directories trackable.
+/*.exe
+/*.spec
+/*.pdf
+/*.html
+!/index.html
+/*.patch
+/*.zip
+
+# Real environment overrides are local. Examples can be published intentionally.
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
 
 .idea/
 .vscode/

@@ -32,13 +32,15 @@ import zlib
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import unquote_plus, urlsplit
+from urllib.parse import unquote_plus
 
 from suveren.checks import GROUP_152, Check, Evidence, Status
 from suveren.cutoff import HostInfo, classify
 from suveren.errors import ModuleError
+from suveren.ownership import authorized_https
+from suveren.privacy import HIDDEN, redact_reference, redact_text
 from suveren.render import FORM_FLUSH_MS, FORM_WATCH_MS, FormProbe, Sent
-from suveren.utils import registrable_domain
+from suveren.utils import registrable_domain, url_host
 
 TITLE = "Данные из форм до отправки"
 # Said before the experiment runs: it touches the site's forms.
@@ -106,7 +108,7 @@ class Canaries:
         """The values for the report; the owner's own number is not written out."""
         values = self.values()
         if self.own_phone:
-            values["phone"] = self.phone[:3] + "*****" + self.phone[-2:]
+            values["phone"] = HIDDEN
         return values
 
     def values(self) -> dict[str, str]:
@@ -231,8 +233,9 @@ class Leak:
     how: str  # PLAIN, PACKED, BASE64 or a hash
 
     def to_dict(self) -> dict[str, str]:
-        return {"page": self.page, "kind": self.kind, "host": self.host,
-                "method": self.method, "url": self.url, "how": self.how}  # fmt: skip
+        return {"page": redact_reference(self.page, origin_only=True),
+                "kind": self.kind, "host": self.host, "method": self.method,
+                "url": redact_reference(self.url, origin_only=True), "how": self.how}  # fmt: skip
 
 
 def find_leaks(probe: FormProbe, canaries: Canaries) -> list[Leak]:
@@ -243,7 +246,7 @@ def find_leaks(probe: FormProbe, canaries: Canaries) -> list[Leak]:
     phone = canaries.phone_pattern() if "phone" in typed else None
     found: dict[tuple[str, str, str], Leak] = {}
     for sent in probe.sent:
-        host = (urlsplit(sent.url).hostname or "").lower()
+        host = url_host(sent.url)
         for kind, how in _search(sent, needles, phone):
             key = (host, kind, how)
             if key not in found:
@@ -303,11 +306,11 @@ class FormLeaks:
             "watch_seconds": (FORM_WATCH_MS + FORM_FLUSH_MS) // 1000,
             "pages": [
                 {
-                    "url": p.final_url or p.url,
+                    "url": redact_reference(p.final_url or p.url, origin_only=True),
                     "fields": [
                         {
                             "kind": f["kind"],
-                            "label": f["label"],
+                            "label": redact_text(f["label"]),
                             "visible": f["visible"],
                             "typed": bool(f.get("value")),
                         }
@@ -317,7 +320,7 @@ class FormLeaks:
                 }
                 for p in self.pages
             ],
-            "errors": self.errors,
+            "errors": [redact_text(error, origin_only=True) for error in self.errors],
             "leaks": [{**leak.to_dict(), **recipient(leak.host)} for leak in self.leaks],
             "own": [leak.to_dict() for leak in self.own],
         }
@@ -343,7 +346,9 @@ def _fields(n: int) -> str:
 
 def leak_check(r: FormLeaks) -> Check:
     if not r.pages:
-        reason = r.errors[0] if r.errors else "браузер не открыл страницы"
+        reason = (
+            redact_text(r.errors[0], origin_only=True) if r.errors else "браузер не открыл страницы"
+        )
         return Check(GROUP_152, TITLE, Status.UNKNOWN, f"Не проверено: {reason}.")
     filled = r.filled
     typed = {f["kind"] for f in filled}
@@ -368,9 +373,18 @@ def leak_check(r: FormLeaks) -> Check:
     if r.own:
         own = (
             f" Сам сайт получает введённое ещё до отправки ({_kinds({x.kind for x in r.own})}):"
-            f" {r.own[0].method} {r.own[0].url}."
+            f" {r.own[0].method} {redact_reference(r.own[0].url, origin_only=True)}."
         )
     if not r.leaks:
+        if r.errors:
+            return Check(
+                GROUP_152,
+                TITLE,
+                Status.UNKNOWN,
+                f"{done} В проверенной части утечки не замечены, но не все страницы "
+                f"удалось проверить.{own}",
+                law=LAW,
+            )
         return Check(
             GROUP_152,
             TITLE,
@@ -394,8 +408,9 @@ def leak_check(r: FormLeaks) -> Check:
         hows = ", ".join(dict.fromkeys(x.how for x in leaks))
         first = leaks[0]
         lines.append(
-            f"{who} — {_kinds(kinds)} ({hows}); запрос {first.method} {first.url}, "
-            f"страница {_path(first.page)}"
+            f"{who} — {_kinds(kinds)} ({hows}); запрос {first.method} "
+            f"к {redact_reference(first.url, origin_only=True)}, "
+            f"с сайта {redact_reference(first.page, origin_only=True)}"
         )
     if len(by_host) > SHOWN:
         lines.append(f"и ещё {len(by_host) - SHOWN}")
@@ -410,18 +425,14 @@ def leak_check(r: FormLeaks) -> Check:
     evidence = [
         Evidence(
             "request",
-            f"{x.host}: {KIND_RU[x.kind]} {x.how}, страница {_path(x.page)}",
-            f"{x.method} {x.url}",
+            f"{x.host}: {KIND_RU[x.kind]} {x.how}, сайт "
+            f"{redact_reference(x.page, origin_only=True)}",
+            f"{x.method} {redact_reference(x.url, origin_only=True)}",
         )
         for x in [*r.leaks, *r.own][:10]
     ]
     advice = _advice(r, foreign, password)
     return Check(GROUP_152, TITLE, status, details, advice, law=LAW, evidence=evidence)
-
-
-def _path(url: str) -> str:
-    parts = urlsplit(url)
-    return parts.path or "/"
 
 
 def _advice(r: FormLeaks, foreign: list[str], password: bool) -> str:
@@ -490,6 +501,7 @@ async def run_form_leaks(
     timeout: float = 25.0,
     canaries: Canaries | None = None,
     phone: str | None = None,
+    authorized_host: str | None = None,
 ) -> tuple[Check, FormLeaks, dict[str, Any]]:
     """Type test values into the forms of ``urls`` (the first is the home page) and
     report which third parties received them. Returns the check, the details and the
@@ -498,13 +510,25 @@ async def run_form_leaks(
 
     canaries = canaries or Canaries.new(phone)
     result = FormLeaks()
+    if not authorized_host or authorized_host != site:
+        result.errors.append("владение сайтом для заполнения форм не подтверждено")
+        return leak_check(result), result, result.to_dict(canaries)
+    pages = [url for url in urls[:MAX_PAGES] if authorized_https(url, authorized_host)]
+    if len(pages) < len(urls[:MAX_PAGES]):
+        result.errors.append("пропущены страницы вне подтверждённого HTTPS-сайта")
+    if not pages:
+        return leak_check(result), result, result.to_dict(canaries)
     async with BrowserSession(timeout=timeout) as session:
-        for url in urls[:MAX_PAGES]:
+        for url in pages:
             try:
-                result.pages.append(await session.fill_forms(url, canaries.values()))
+                result.pages.append(
+                    await session.fill_forms(
+                        url, canaries.values(), authorized_host=authorized_host
+                    )
+                )
             except ModuleError as exc:
                 result.errors.append(str(exc))
-    landed = {registrable_domain(urlsplit(p.final_url).hostname or "") for p in result.pages} - {""}
+    landed = {registrable_domain(url_host(p.final_url)) for p in result.pages} - {""}
     leaks = [leak for p in result.pages for leak in find_leaks(p, canaries)]
     own_domains = {registrable_domain(site), *landed}
     result.own = [x for x in leaks if registrable_domain(x.host) in own_domains]

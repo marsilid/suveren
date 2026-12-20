@@ -1,9 +1,10 @@
 """The core: scan plans (profiles, --checks), narrowing, SARIF and CI exit codes."""
 
+import pytest
 from test_view import sample_report
 from typer.testing import CliRunner
 
-from suveren.catalog import MAIL, WEB
+from suveren.catalog import MAIL, WEB, SelectionError
 from suveren.checks import GROUP_152, Check, Status
 from suveren.cli import FailOn, app, failing_checks
 from suveren.crawl import DEFAULT_PAGES
@@ -19,8 +20,10 @@ def test_profiles():
     assert standard.modules == frozenset(SCAN_MODULES) - {"cutoff", "formleaks", "ownsite"}
     assert not standard.browser and standard.pages == DEFAULT_PAGES and standard.only is None
     assert make_plan(Profile.quick).modules == frozenset()
-    deep = make_plan(Profile.deep, pages=2)
+    deep = make_plan(Profile.deep)
     assert deep.browser and deep.pages == DEEP_PAGES
+    assert make_plan(Profile.deep, pages=0).pages == 0
+    assert make_plan(Profile.deep, pages=2).pages == 2
     assert make_plan(skip={"mail", "subdomains"}).modules == frozenset(
         {"compliance", "blocklist", "security"}
     )
@@ -32,13 +35,14 @@ def test_checks_choose_modules_and_skip_wins():
     assert plan.only == frozenset({"SUV-MAIL-004", "SUV-MAIL-006", "SUV-WEB-004"})
     # A chosen check runs even in the quick profile; --no-mail still switches it off.
     assert make_plan(Profile.quick, checks="dkim").modules == frozenset({"mail"})
-    assert make_plan(checks="dkim", skip={"mail"}).modules == frozenset()
+    with pytest.raises(SelectionError, match="--no-mail"):
+        make_plan(checks="dkim", skip={"mail"})
     kwargs = plan.kwargs()
     assert kwargs["mail"] and kwargs["security"] and not kwargs["compliance"]
     # Every module has its switch: a new one added to SCAN_MODULES only must not be lost.
     from suveren.plan import SCAN_MODULES
 
-    assert set(kwargs) == {*SCAN_MODULES, "browser", "pages", "only"}
+    assert set(kwargs) == {*SCAN_MODULES, "browser", "pages", "only", "required"}
 
 
 def test_narrow_keeps_why_a_chosen_check_is_missing():
@@ -47,7 +51,8 @@ def test_narrow_keeps_why_a_chosen_check_is_missing():
     hsts = Check(WEB, "Принудительный HTTPS (HSTS)", Status.UNKNOWN)
     kept = narrow([verdict, csp, hsts], {"SUV-MAIL-003", "SUV-WEB-004"})
     # DMARC is missing because DNS failed: the verdict says so. HSTS is not chosen.
-    assert [c.id for c in kept] == ["SUV-MAIL-001", "SUV-WEB-004"]
+    assert [c.id for c in kept] == ["SUV-MAIL-001", "SUV-WEB-004", "SUV-MAIL-003"]
+    assert kept[-1].status is Status.UNKNOWN
 
 
 def test_sarif_has_rules_results_and_levels():

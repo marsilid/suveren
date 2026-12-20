@@ -30,11 +30,11 @@ from suveren.sanctions import (
     SOURCE_TITLES,
     Hit,
     load_index,
-    name_key,
+    same_name,
     screen_company,
     screen_person,
 )
-from suveren.utils import normalize_domain, registrable_domain
+from suveren.utils import parse_target, registrable_domain, url_host
 
 GROUP = "Проверка компании"
 YOUNG_DAYS = 365
@@ -57,6 +57,7 @@ class CompanyReport:
     sanctions_sources: list[str] = field(default_factory=list)
     # Source key -> age in days of an outdated copy the screening had to use.
     sanctions_stale: dict[str, int] = field(default_factory=dict)
+    sanctions_undated: list[str] = field(default_factory=list)
     # Register -> where the answer came from and when: "egrul", "rkn", "sanctions:us"...
     sources: dict[str, str] = field(default_factory=dict)
     whois_org: str | None = None
@@ -73,7 +74,7 @@ class CompanyReport:
 
     @property
     def title(self) -> str:
-        if self.egrul:
+        if self.egrul and self.egrul.has_name:
             return self.egrul.name_short or self.egrul.name_full
         return self.domain or self.query
 
@@ -100,6 +101,8 @@ class CompanyReport:
             "rkn_operator": self.operator.to_dict() if self.operator else None,
             "sanctions": {
                 "sources": [SOURCE_TITLES.get(s, s) for s in self.sanctions_sources],
+                "stale_sources_days": self.sanctions_stale,
+                "undated_sources": self.sanctions_undated,
                 "company": [h.to_dict() for h in self.company_hits],
                 "head": [h.to_dict() for h in self.person_hits],
             },
@@ -178,6 +181,16 @@ def _egrul_checks(report: CompanyReport) -> list[Check]:
                 else "Реквизиты компании неизвестны.",
             )
         )
+    elif rec.active is None:
+        checks.append(
+            Check(
+                GROUP,
+                "ЕГРЮЛ / ЕГРИП",
+                Status.UNKNOWN,
+                "Запись найдена, но статус деятельности не удалось прочитать из ответа.",
+                "Сверьте статус и дату прекращения деятельности в выписке ЕГРЮЛ / ЕГРИП.",
+            )
+        )
     elif rec.active:
         checks.append(Check(GROUP, "ЕГРЮЛ / ЕГРИП", Status.OK, "Действующая организация."))
     else:
@@ -239,19 +252,30 @@ def _sanction_checks(report: CompanyReport, sanctions_ok: bool | None) -> list[C
         f"{SOURCE_TITLES.get(k, k)} — {d} дн." for k, d in sorted(report.sanctions_stale.items())
     )
     if old:
-        gap += f" Обновить не удалось, использованы старые копии: {old}"
+        gap += f" Возраст копии или публикации превышает порог актуальности: {old}."
+    if report.sanctions_undated:
+        names = ", ".join(SOURCE_TITLES.get(k, k) for k in report.sanctions_undated)
+        gap += f" Не подтверждена дата публикации: {names}."
     # Without ЕГРЮЛ only the ИНН/ОГРН is screened, and most entries in the lists have none.
-    ids_only = rec is None and bool(report.inn or report.ogrn)
+    has_name = bool(rec and rec.has_name)
+    ids_only = not has_name and bool(report.inn or report.ogrn)
     if ids_only:
-        why = "ЕГРЮЛ не дал запись компании" if report.egrul_error else "в ЕГРЮЛ её нет"
-        gap += f" Сверены только ИНН и ОГРН: {why}, и название сверить не с чем."
-    clean = Status.UNKNOWN if missing or old or ids_only else Status.OK
+        if rec is not None:
+            why = "в записи нет названия"
+        elif report.egrul_error:
+            why = "ЕГРЮЛ не дал запись компании"
+        else:
+            why = "в ЕГРЮЛ её нет по указанным реквизитам"
+        gap += (
+            f" Сверены только известные идентификаторы (ИНН/ОГРН): {why}, название не подтверждено."
+        )
+    clean = Status.UNKNOWN if missing or old or ids_only or report.sanctions_undated else Status.OK
     retry = "Повторите проверку позже с --refresh." if clean is Status.UNKNOWN else ""
     if sanctions_ok is None:
         pass
     elif not sanctions_ok:
         checks.append(Check(GROUP, "Санкционные списки", Status.UNKNOWN, "Списки не загрузились."))
-    elif rec is None and not (report.inn or report.ogrn):
+    elif not has_name and not (report.inn or report.ogrn):
         checks.append(
             Check(
                 GROUP,
@@ -273,17 +297,29 @@ def _sanction_checks(report: CompanyReport, sanctions_ok: bool | None) -> list[C
             if others
             else ""
         )
-        if strong:
-            lists = ", ".join(dict.fromkeys(SOURCE_TITLES[h.entry.source] for h in strong))
+        uncertain_dates = set(report.sanctions_stale) | set(report.sanctions_undated)
+        fresh_strong = [h for h in strong if h.entry.source not in uncertain_dates]
+        if fresh_strong:
+            lists = ", ".join(dict.fromkeys(SOURCE_TITLES[h.entry.source] for h in fresh_strong))
             checks.append(
                 Check(
                     GROUP,
                     "Санкционные списки",
                     Status.FAIL,
                     ("Предприниматель" if rec and rec.individual else "Организация")
-                    + f" в санкционных списках: {lists} (совпали ИНН или ОГРН).",
-                    "Сделки с ней несут риск вторичных санкций для банков и партнёров. "
-                    "Подробности в таблице ниже.",
+                    + f": совпадение по ИНН или ОГРН в проверенной выгрузке ({lists})."
+                    + gap,
+                    "Сверьте запись и её применимость в первоисточнике перед принятием решения.",
+                )
+            )
+        elif strong:
+            checks.append(
+                Check(
+                    GROUP,
+                    "Санкционные списки",
+                    Status.WARN,
+                    "ИНН или ОГРН совпал в копии. Актуальный статус не подтверждён." + gap,
+                    "Сверьте запись с актуальной выгрузкой первоисточника.",
                 )
             )
         elif named:
@@ -315,7 +351,11 @@ def _sanction_checks(report: CompanyReport, sanctions_ok: bool | None) -> list[C
                     GROUP,
                     "Санкционные списки",
                     clean,
-                    (f"Не найдена в списках: {sources}." if sources else "Не найдена.")
+                    (
+                        f"В проверенных данных совпадений не найдено: {sources}."
+                        if sources
+                        else "Совпадение не подтверждено."
+                    )
                     + gap
                     + also
                     # The OFAC 50% rule reaches through owners, and they are not screened.
@@ -348,7 +388,7 @@ def _sanction_checks(report: CompanyReport, sanctions_ok: bool | None) -> list[C
         elif head:
             # A sole trader found by ИНН is that very person: "may be a namesake" next to
             # the ИНН match contradicted it.
-            by_inn = {id(h.entry) for h in strong}
+            by_inn = {id(h.entry) for h in fresh_strong}
             if rec and rec.individual and any(id(h.entry) in by_inn for h in report.person_hits):
                 checks.append(
                     Check(
@@ -489,7 +529,8 @@ def _site_check(report: CompanyReport) -> Check:
             GROUP,
             title,
             Status.UNKNOWN,
-            f"{where}, но ЕГРЮЛ не ответил: с владельцем домена сравнить не с чем.",
+            f"{where}, но подтверждённая запись ЕГРЮЛ не получена: "
+            "с владельцем домена сравнить не с чем.",
             "Повторите проверку позже.",
             link=report.inn_source,
         )
@@ -504,14 +545,15 @@ def _site_check(report: CompanyReport) -> Check:
             "домен в выписке ЕГРЮЛ.",
             link=report.inn_source,
         )
-    org_key = name_key(report.whois_org)
     names = [rec.name_full, rec.name_short or ""]
-    if any(org_key and (org_key <= name_key(n) or name_key(n) <= org_key) for n in names if n):
+    if any(same_name(report.whois_org, n) for n in names if n):
         return Check(
             GROUP,
             title,
-            Status.OK,
-            f"{where}, владелец домена в WHOIS совпадает: {report.whois_org}.",
+            Status.UNKNOWN,
+            f"{where}. Названия в WHOIS и ЕГРЮЛ похожи, но связь домена с указанным ИНН "
+            "этим не подтверждена.",
+            "Сверьте реквизиты в независимом документе, который прямо называет домен.",
             link=report.inn_source,
         )
     return Check(
@@ -545,6 +587,9 @@ async def _from_site(
             problem = page_problem(page.status, html, rendered=True)
         except ModuleError as exc:
             report.notes.append(f"Режим --browser не сработал: {exc}.")
+    landed = url_host(base)
+    if landed and registrable_domain(landed) != registrable_domain(report.domain):
+        problem = "страница переадресовала на другой домен; реквизиты исходного сайта не проверены"
     report.site_problem = problem
     if problem:
         report.notes.append(f"Сайт {report.domain}: {problem}.")
@@ -570,7 +615,24 @@ def pick_record(rows: list[EgrulRecord], query: str) -> EgrulRecord | None:
     exact = [r for r in rows if query in (r.inn, r.ogrn)]
     if not exact:
         return None
-    return max(exact, key=lambda r: (r.active, r.registered or date.min))
+    return max(
+        exact,
+        key=lambda r: (r.active is True, r.registered or date.min, r.active is None),
+    )
+
+
+def company_target(raw: str) -> str:
+    """Return a verified identifier or a bare, normalised host, never an arbitrary URL."""
+    value = raw.strip()
+    if classify(value):
+        return value
+    try:
+        return parse_target(value, domain_only=True).host
+    except InvalidTargetError:
+        # Even rejected pasted text can carry a password or a private query string.
+        raise InvalidTargetError(
+            "Укажите домен без пути и параметров либо ИНН/ОГРН с верной контрольной цифрой."
+        ) from None
 
 
 async def run_company(
@@ -581,7 +643,7 @@ async def run_company(
     refresh: bool = False,
     browser: bool = False,
 ) -> CompanyReport:
-    value = target.strip()
+    value = company_target(target)
     kind = classify(value)
     report = CompanyReport(query=value)
     if kind == "inn":
@@ -589,12 +651,7 @@ async def run_company(
     elif kind == "ogrn":
         report.ogrn = value
     else:
-        try:
-            report.domain = normalize_domain(value)
-        except InvalidTargetError as exc:
-            raise InvalidTargetError(
-                f"«{target}» — это не ИНН, не ОГРН и не домен (проверьте контрольную цифру)"
-            ) from exc
+        report.domain = value
 
     async with make_client(timeout) as client:
         if report.domain:
@@ -632,6 +689,7 @@ async def run_company(
                 sanctions_ok = True
                 report.sanctions_sources = index.sources
                 report.sanctions_stale = index.stale
+                report.sanctions_undated = index.undated
                 report.sources |= {f"sanctions:{k}": v for k, v in index.copies.items()}
                 report.notes += index.notes
                 rec = report.egrul

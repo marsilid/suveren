@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import shlex
 import subprocess
 import sys
 from collections.abc import Callable
@@ -20,8 +21,10 @@ from typer.exceptions import TyperException
 
 from suveren import __version__
 from suveren.clirus import translate
+from suveren.errors import InvalidTargetError
 from suveren.net import proxy_note
-from suveren.utils import reports_dir
+from suveren.privacy import redact_text
+from suveren.utils import normalize_domain, reports_dir
 
 REPORTS = reports_dir()
 SITES_TEMPLATE = (
@@ -51,8 +54,28 @@ GROUPS = (
 
 
 def safe_name(target: str) -> str:
-    """A file name from a site address or an ИНН."""
-    return "".join(c if c.isalnum() or c in ".-" else "_" for c in target)
+    """Use only the domain or company ID, never a pasted URL's credentials or path."""
+    if target.isascii() and target.isdecimal() and len(target) in (10, 12, 13, 15):
+        return target
+    try:
+        host = normalize_domain(target)
+    except InvalidTargetError:
+        return "site"
+    first = host.partition(".")[0]
+    reserved = {"con", "prn", "aux", "nul"} | {
+        f"{kind}{i}" for kind in ("com", "lpt") for i in range(1, 10)
+    }
+    name = f"site-{host}" if first in reserved else host
+    return name[:220].rstrip(".")
+
+
+def _arguments(text: str) -> list[str]:
+    """Whitespace-separated arguments with quotes; backslashes are Windows paths."""
+    lexer = shlex.shlex(text, posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""  # a pasted URL can contain a fragment
+    lexer.escape = ""
+    return list(lexer)
 
 
 def open_path(path: Path) -> None:
@@ -111,11 +134,12 @@ class _Menu:
                 # runs in its own window, which would close.
                 format_message = getattr(exc, "format_message", None)
                 message = translate(format_message() if format_message else str(exc))
-                self.console.print(f"  [red]{escape(message)}[/]")
+                self.console.print(f"  [red]{escape(redact_text(message))}[/]")
 
-    def ask(self, prompt: str) -> str:
+    def ask(self, prompt: str, *, unquote: bool = True) -> str:
         try:
-            return self.console.input(f"  [{DIM}]{prompt}[/]  ").strip().strip('"')
+            value = self.console.input(f"  [{DIM}]{prompt}[/]  ").strip()
+            return value.strip('"') if unquote else value
         except (EOFError, KeyboardInterrupt):
             return ""
 
@@ -130,13 +154,19 @@ class _Menu:
     def scan(self) -> None:
         # After the address the flags of `suveren scan` may follow, as on the command
         # line ("сайт.ru --pages 30 --pdf отчёт.pdf"); what they set is not asked again.
-        words = self.ask("Адрес сайта (можно с флагами, как в командной строке)").split()
+        entry = self.ask("Адрес сайта (пути с пробелами — в кавычках)", unquote=False)
+        try:
+            words = _arguments(entry)
+        except ValueError:
+            self.console.print("  [red]Не закрыты кавычки. Повторите ввод.[/]")
+            return
         if not words:
             return
         target, flags = words[0], words[1:]
+        options = {flag.partition("=")[0] for flag in flags if flag.startswith("-")}
         REPORTS.mkdir(exist_ok=True)
         args = ["scan", target]
-        if "--profile" not in flags and "-P" not in flags and "--quick" not in flags:
+        if not (options & {"--profile", "-P", "--quick"}):
             self.console.print(f"  [bold {ACCENT}]1[/]  Обычная  [{DIM}]~20 с: без браузера[/]")
             self.console.print(
                 f"  [bold {ACCENT}]2[/]  Глубокая [{DIM}]~1 мин: браузер, отключение "
@@ -144,7 +174,7 @@ class _Menu:
             )
             deep = self.ask("Какая проверка? (Enter — обычная)") == "2"
             args += ["--profile", "deep" if deep else "standard"]
-        if "--pdf" not in flags and self.yes("Сохранить ещё и PDF"):
+        if "--pdf" not in options and self.yes("Сохранить ещё и PDF"):
             args += ["--pdf", str(REPORTS / f"{safe_name(target)}.pdf")]
         self.console.print()
         self.call(*args, *flags)

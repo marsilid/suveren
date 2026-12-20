@@ -17,7 +17,6 @@ from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from typing import Any
-from urllib.parse import urljoin, urlsplit
 
 import httpx
 from cryptography import x509
@@ -38,12 +37,12 @@ from suveren.errors import TIMEOUTS
 from suveren.leaks import TITLE as LEAK_TITLE
 from suveren.leaks import leak_check, scan_scripts
 from suveren.net import open_public
-from suveren.page import document_base
+from suveren.page import active_markup, document_base
 from suveren.scriptgraph import build as build_graph
 from suveren.scriptgraph import graph_check
 from suveren.scriptgraph import svg as graph_svg
 from suveren.subdomains import is_registered
-from suveren.utils import plural, registrable_domain
+from suveren.utils import join_url, plural, registrable_domain, split_url, url_host
 from suveren.vulns import TITLE as VULN_TITLE
 from suveren.vulns import bundled, detect, load_database, vuln_check
 
@@ -113,7 +112,7 @@ class Resource:
 
     @property
     def host(self) -> str:
-        return (urlsplit(self.url).hostname or "").lower()
+        return url_host(self.url)
 
 
 class _ResourceParser(HTMLParser):
@@ -133,8 +132,8 @@ class _ResourceParser(HTMLParser):
             self.csp_meta.append(a.get("content", ""))
 
     def _add(self, src: str, kind: str, a: dict[str, str]) -> None:
-        url = urljoin(self.base, src.strip())
-        if url.startswith(("http://", "https://")):
+        url = join_url(self.base, src.strip())
+        if url is not None and url.startswith(("http://", "https://")):
             self.found.append(Resource(url, kind, bool(a.get("integrity")), self.page))
 
 
@@ -143,7 +142,7 @@ def page_resources(html: str, base: str, page: str = "/") -> tuple[list[Resource
     base = document_base(base, html)
     parser = _ResourceParser(base, page)
     with contextlib.suppress(Exception):  # malformed markup: keep what was parsed
-        parser.feed(html)
+        parser.feed(active_markup(html))
         parser.close()
     return parser.found, parser.csp_meta
 
@@ -983,7 +982,9 @@ async def probe_plain_http(client: httpx.AsyncClient, host: str) -> tuple[str | 
             # finally gets is unknown (external review, 30.11).
             return None, "соединение по HTTP оборвалось, что получит посетитель, не видно"
         if resp.is_redirect:
-            target = urljoin(url, resp.headers.get("location", ""))
+            target = join_url(url, resp.headers.get("location", ""))
+            if target is None:
+                return None, "перенаправление на нечитаемый адрес"
             if target.lower().startswith("https://"):
                 return "redirect", ""
             url = target
@@ -1327,12 +1328,15 @@ def gather_resources(facts: Facts) -> tuple[list[Resource], list[str]]:
     base = facts.final_url or f"https://{facts.host}/"
     resources, csp_meta = page_resources(facts.html, base, "/")
     for page in facts.extra_pages:
-        found, _ = page_resources(page.html, page.url, urlsplit(page.url).path or "/")
+        page_url = split_url(page.url)
+        path = page_url.path if page_url is not None else ""
+        found, _ = page_resources(page.html, page.url, path or "/")
         resources += found
     # In --browser mode scripts added by other scripts show up only as requests.
     seen = {r.url for r in resources}
     for url in facts.loaded_urls:
-        if urlsplit(url).path.endswith(".js") and url not in seen:
+        parts = split_url(url)
+        if parts is not None and parts.path.endswith(".js") and url not in seen:
             resources.append(Resource(url, "script", False, "/"))
             seen.add(url)
     return resources, csp_meta
@@ -1374,7 +1378,7 @@ async def run_web_checks(
     cookies = list({c.name: c for c in parsed}.values())
     w = WebFacts(facts.domain, https, headers, resources, csp_meta, cookies, None)
     w.page_problem, w.http_problem = facts.page_problem, http_problem
-    final_host = urlsplit(facts.final_url or "").hostname or ""
+    final_host = url_host(facts.final_url or "")
     if final_host and registrable_domain(final_host) != facts.domain and not w.http_problem:
         w.http_problem = f"сайт перенаправил на другой домен, {final_host}"
     meta = re.search(r"""(?is)<meta\s[^>]*name\s*=\s*["']?referrer["']?[^>]*>""", facts.html or "")
@@ -1435,16 +1439,20 @@ async def run_web_checks(
         ]
         pages = [("главная", facts.html)] + [(p.path, p.html) for p in facts.extra_pages]
         heads: dict[str, str] = {}
-        leaks, sources = await scan_scripts(client, list(dict.fromkeys(own)), pages, heads)
+        leaks, coverage = await scan_scripts(client, own, pages, heads)
+        data["leaks_coverage"] = coverage.to_dict()
         data["leaks"] = [x.to_dict() for x in leaks]
         # Every script the pages load, the browser's requests included: versions are
         # often in CDN paths (/jquery/3.4.1/).
         scripts = [r.url for r in resources if r.kind == "script"]
-        scripts += [u for u in facts.loaded_urls if urlsplit(u).path.endswith(".js")]
+        for u in facts.loaded_urls:
+            parts = split_url(u)
+            if parts is not None and parts.path.endswith(".js"):
+                scripts.append(u)
         libs = detect(list(dict.fromkeys(scripts)), heads)
         data["libraries"] = [{"name": x.name, "version": x.version, "where": x.where} for x in libs]
         db = await load_database(client) if libs else bundled()
-        code_checks = [leak_check(leaks, sources), vuln_check(libs, db)]
+        code_checks = [leak_check(leaks, coverage), vuln_check(libs, db)]
         # What CMS the pages already loaded show, with its version: no extra requests.
         cms = detect_cms(pages, facts.final_url or f"https://{facts.host}/", w.domain)
         data["cms"] = [{"name": c.name, "version": c.version} for c in cms]

@@ -133,9 +133,12 @@ def test_read_targets(tmp_path):
         encoding="utf-8",
     )
     hosts, skipped = read_targets(path)
-    assert hosts == ["example.ru", "www.example.com"]
+    assert hosts == ["example.ru"]
     # A typo is skipped with its line number instead of stopping the whole list.
-    assert skipped == ["строка 6: «not a domain!!» — это не доменное имя"]
+    assert (
+        len(skipped) == 2 and "строка 3" in skipped[0] and "для URL используйте scan" in skipped[0]
+    )
+    assert "строка 6" in skipped[1] and "not a domain!!" not in skipped[1]
 
 
 def test_batch_outputs(tmp_path):
@@ -145,12 +148,15 @@ def test_batch_outputs(tmp_path):
     assert row["pd_fail"] == 1
     assert isinstance(row["fines_max"], int)
     # Old columns keep their places in summary.csv; new ones are appended.
-    assert list(row)[-5:] == [
+    assert list(row)[-8:] == [
         "top_risks",
         "fines_max",
         "overall_grade",
         "overall_score",
         "overall_incomplete",
+        "pd_unknown",
+        "pd_status",
+        "blocklist_status",
     ]
     assert list(row)[1:3] == ["grade", "score"]  # independence keeps its place
     index = write_batch_html([report], [("bad.ru", "NXDOMAIN")], tmp_path / "index.html")
@@ -206,8 +212,8 @@ def test_report_tiles_and_table_of_contents():
     ]
     tiles = {t["label"]: t for t in summary_tiles(report)}
     assert tiles["Проблемы"]["value"] == "2" and tiles["Проблемы"]["tone"] == "fail"
-    # The page works without foreign scripts, but foreign DNS or hosting take it all down.
-    assert tiles["Без иностранных сервисов"]["value"] == "сайт не откроется"
+    # A risk from DNS or hosting is not an observed browser outage.
+    assert tiles["Без иностранных сервисов"]["value"] == "риск недоступности"
     nav = navigation(report, has_plan=True)
     assert [n["title"] for n in nav][:2] == ["Что сделать", "Зависимости"]
     assert any(n["title"] == "Персональные данные" and n["fail"] == 1 for n in nav)
@@ -229,7 +235,19 @@ def test_fines_tile_tells_conditional_fines_from_none():
 
     sign_in = BY_ID["SUV-LAW-001"]
     policy = BY_ID["SUV-PD-001"]
-    assert tile([]) == ("не найдены", "muted")
+    assert tile([]) == ("не оценивались", "muted")
+    assert tile([Check("Технические", "DMARC", Status.FAIL, id="SUV-MAIL-003")]) == (
+        "не оценивались",
+        "muted",
+    )
+    assert tile([Check(sign_in.group, sign_in.title, Status.UNKNOWN)]) == (
+        "не оценивались",
+        "muted",
+    )
+    assert tile([Check(sign_in.group, sign_in.title, Status.OK)]) == (
+        "нет признаков в проверенном",
+        "muted",
+    )
     assert tile([Check(sign_in.group, sign_in.title, Status.FAIL)]) == ("возможны: 1", "warn")
     assert tile([Check(policy.group, policy.title, Status.FAIL)]) == ("до 60 тыс. ₽", "fail")
 
@@ -313,7 +331,8 @@ def test_missing_policy_is_a_problem_only_when_the_browser_saw_the_page():
         final_url="https://example.ru/", page=parse_page(html), deps=[], rendered=True
     )
     checks = {c.title: c for c in evaluate(data, html)}
-    assert checks["Политика обработки персональных данных"].status is Status.FAIL
+    observed = checks["Политика обработки персональных данных"]
+    assert observed.status is Status.WARN and "На проверенных страницах" in observed.details
 
 
 def test_overall_scope_warns_when_much_was_not_checked():
@@ -342,7 +361,7 @@ def test_templates_use_only_defined_colours():
 
 
 def test_a_section_that_did_not_run_counts_as_all_its_checks():
-    from suveren.advice import overall_scope
+    from suveren.advice import overall_scope, unchecked
     from suveren.catalog import BY_ID
     from suveren.models import Report
 
@@ -357,10 +376,10 @@ def test_a_section_that_did_not_run_counts_as_all_its_checks():
     scope = overall_scope(report)
     ran = scope.split(";")[0]
     assert "законы" not in ran and "безопасность" not in ran
-    assert "оценка не выше B" in scope
-    assert (
-        "оценка неполная, не проверены: 152-ФЗ на страницах сайта, заголовки безопасности" in scope
-    )
+    assert "оценка неполная, не выше B" in scope
+    assert "не проверены: 152-ФЗ на страницах сайта, заголовки безопасности" in scope
+    # Section failure markers do not invent a denominator of individual checks.
+    assert unchecked(report) is None
     from suveren.advice import incomplete
 
     assert (

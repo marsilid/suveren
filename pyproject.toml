@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "suveren"
-version = "3.0.3"
+version = "3.0.4"
 description = "Аудит сайта и компании: иностранные сервисы, 152-ФЗ, блокировки РКН, ЕГРЮЛ и санкционные списки"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -29,7 +29,8 @@ dependencies = [
     "httpcore>=1.0,<2",
     "certifi>=2026.10.19",  # PYSEC-2026-4320 in earlier versions (pip-audit)
     "dnspython>=2.9.2",  # CVE-2026-128089 in earlier versions (pip-audit)
-    "typer>=0.12",
+    # The menu uses typer.exceptions; the locked CLI smoke runs on this version.
+    "typer>=0.28.0",
     "rich>=13.7",
     "jinja2>=3.1",
     "cryptography>=42",
@@ -54,12 +55,16 @@ suveren = "suveren.cli:app"
 [tool.hatch.build.targets.wheel]
 packages = ["src/suveren"]
 
-# The source package on PyPI: the code and what its tests need, not the repo's
-# screenshots, CI and editor settings.
+# Include the build inputs and exact repository fixtures the bundled tests read.
+# Screenshots, unrelated workflows and editor settings are not needed.
 [tool.hatch.build.targets.sdist]
 include = [
     "src/", "tests/", "tools/",
-    "README.md", "README.en.md", "CHANGELOG.md", "LICENSE", "COPYRIGHT", "pyproject.toml",
+    "packaging/", "Suveren.bat", "Dockerfile",
+    "docs/checks.md", "examples/plugins/security_txt.py",
+    ".github/dependabot.yml", ".github/workflows/ci.yml", ".github/workflows/release.yml",
+    "README.md", "README.en.md", "CHANGELOG.md", "SECURITY.md",
+    "LICENSE", "COPYRIGHT", "pyproject.toml",
 ]
 
 [tool.ruff]

@@ -40,8 +40,20 @@ def test_flags_after_the_address_are_used_and_not_asked_again():
 
 def test_deep_check_with_pdf():
     calls = run(["1", "https://example.ru/", "2", "да", "", "0"])
-    pdf = str(Path("reports") / "https___example.ru_.pdf")
+    pdf = str(Path("reports") / "example.ru.pdf")
     assert calls == [["scan", "https://example.ru/", "--profile", "deep", "--pdf", pdf]]
+
+
+def test_pasted_url_does_not_name_the_report_after_its_query():
+    target = "https://example.ru/contacts?reference=sample-note#section"
+    calls = run(["1", target, "", "да", "", "0"])
+    pdf = str(Path("reports") / "example.ru.pdf")
+    assert calls == [["scan", target, "--profile", "standard", "--pdf", pdf]]
+
+
+def test_quoted_windows_pdf_path_stays_one_argument():
+    calls = run(["1", r'example.ru --profile=standard --pdf="C:\Мои отчёты\итог.pdf"', "", "0"])
+    assert calls == [["scan", "example.ru", "--profile=standard", r"--pdf=C:\Мои отчёты\итог.pdf"]]
 
 
 def test_a_bad_flag_is_said_and_the_menu_stays():

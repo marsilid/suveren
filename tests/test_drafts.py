@@ -29,23 +29,30 @@ def test_policy_lists_services_countries_and_server():
     text = policy(report(), date(2026, 11, 1))
     assert text.count(WARNING) == 2 and "Составлено: 01.11.2026" in text
     assert "- Google Analytics (США)" in text and "- Яндекс Метрика (Россия)" in text
-    assert "передаются в: США." in text and "Сервер сайта: Selectel (Россия)" in text
-    assert "аналитики: Яндекс Метрика, Google Analytics" in text
+    assert "Страны из каталога обнаруженных сервисов: США." in text
+    assert "Хостинг по данным отчёта: Selectel (Россия)" in text
+    assert "Место базы данных внешней проверкой не установлено" in text
+    assert "Данные посетителей (IP-адрес, cookies, сведения о браузере) передаются" not in text
+    assert "Сайт использует файлы cookie" not in text
     assert FILL.format("полное наименование, ИНН, ОГРН, адрес") in text
 
 
 def test_policy_without_services():
     empty = Report("a.ru").to_dict()
     text = policy(empty)
-    assert "Сторонних сервисов, получающих данные посетителей, Suveren не увидел." in text
-    assert FILL.format("где находится сервер с базой данных") in text
+    assert "нет сведений о сторонних сервисах" in text
+    assert "ЗАПОЛНИТЕ: где фактически расположены базы" in text
+    assert "ЗАПОЛНИТЕ: проверьте, устанавливаются ли cookie" in text
+    assert "Сайт использует файлы cookie" not in text
+    assert "в базах на территории России" not in text
 
 
 def test_consent_names_foreign_countries():
     text = consent(report())
     assert text.count(WARNING) == 2 and "ст. 9 ч. 1" in text
-    assert "в странах: США." in text
-    assert "в странах" not in consent(Report("a.ru").to_dict())
+    assert "страны сервисов по каталогу — США." in text
+    assert "Я согласен на передачу данных" not in text
+    assert "страны сервисов по каталогу" not in consent(Report("a.ru").to_dict())
     with pytest.raises(ValueError):
         draft(report(), "contract")
 
@@ -58,3 +65,21 @@ def test_draft_command(tmp_path):
     out = tmp_path / "shop.ru-consent-черновик.md"
     assert out.exists() and "юристом" in result.output
     assert CliRunner().invoke(app, ["draft", str(path), "-k", "x"]).exit_code == 2
+
+
+def test_draft_keeps_markup_and_browser_observations_distinct():
+    saved = report()
+    saved["facts"]["dataflow"] = [
+        {
+            "observations": [
+                {"name": "Google Analytics", "kind": "catalog", "requested": False},
+                {"name": "Google Fonts", "kind": "catalog", "requested": True},
+                {"name": "Несверенный файл", "requested": "true"},
+            ]
+        },
+    ]
+    text = policy(saved)
+    assert "- Google Analytics: признак в коде." in text
+    assert "- Google Fonts: наблюдалось начало запроса браузера." in text
+    assert "Несверенный файл" not in text
+    assert "они не устанавливают доставку или состав данных" in text

@@ -11,7 +11,10 @@ from __future__ import annotations
 import re
 from collections import Counter
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from suveren.models import Report
 
 # Words that mean "do something" or "this is dangerous": out of place in an OK check.
 _ALARM = re.compile(
@@ -81,12 +84,25 @@ def audit(report: dict[str, Any]) -> list[Issue]:
     if pd10 and pd10["status"] == "warn" and not report.get("facts", {}).get("dataflow"):
         issues.append(Issue("flow-missing", "SUV-PD-010", "внимание, а таблицы стран нет"))
 
+    facts = report.get("facts") or {}
+    raw_scope = facts.get("scan_scope")
+    scope = raw_scope if isinstance(raw_scope, dict) else {}
+    selected, modules = scope.get("selected_checks"), scope.get("modules")
+    required = scope.get("required_checks")
+    expected = {i for i in required if isinstance(i, str)} if isinstance(required, list) else set()
+    for cid in sorted(expected - by_id.keys()):
+        issues.append(Issue("required-check-missing", cid, "нет результата выбранной проверки"))
+
     sections = {cid.rsplit("-", 1)[0] for cid in by_id}
-    if "SUV-MAIL" in sections and "SUV-WEB" not in sections and "SUV-PD" in sections:
+    expect_web = selected is None and (not isinstance(modules, list) or "security" in modules)
+    if expect_web and "SUV-MAIL" in sections and "SUV-WEB" not in sections and "SUV-PD" in sections:
         issues.append(Issue("section-vanished", "", "раздел безопасности сайта пропал целиком"))
     # profi.ru, 2026-10-23: one handshake timed out and the TLS check left the report.
-    https = str(report.get("facts", {}).get("final_url") or "").startswith("https://")
-    if https and {"SUV-WEB-001", "SUV-WEB-005"} <= by_id.keys() and "SUV-WEB-008" not in by_id:
+    https = str(facts.get("final_url") or "").startswith("https://")
+    if (
+        expect_web and https and {"SUV-WEB-001", "SUV-WEB-005"} <= by_id.keys()
+        and "SUV-WEB-008" not in by_id
+    ):  # fmt: skip
         issues.append(Issue("check-vanished", "SUV-WEB-008", "сайт на HTTPS, а проверки TLS нет"))
 
     # sravni.ru, 2026-10-25: A, NS and MX timed out, yet the grade was not "неполная".
@@ -103,11 +119,17 @@ def _grade_rules(report: dict[str, Any]) -> list[Issue]:
     that breaks them is a bug in the scoring, not in a check."""
     from suveren import __version__
     from suveren.advice import OVERALL_PENALTY, SECOND_ORDER
-    from suveren.models import PENALTIES, UNSEEN_CAP, Severity, grade_for
+    from suveren.models import PENALTIES, SCHEMA_VERSION, UNSEEN_CAP, Severity, grade_for
 
     issues: list[Issue] = []
     facts = report.get("facts") or {}
-    unseen = bool(facts.get("page_unseen") or facts.get("dns_unanswered"))
+    # 1.12 and earlier did not cap independence on a missing jurisdiction,
+    # unreadable internal pages or Chromium fallback. Judge their own score contract.
+    unseen = (
+        _coverage_report(report).independence_incomplete
+        if report.get("schema_version") == SCHEMA_VERSION
+        else bool(facts.get("page_unseen") or facts.get("dns_unanswered"))
+    )
     incomplete_reasons = report.get("overall_incomplete") or []
     for key, name in (("overall", "общая"), ("", "независимость")):
         score = report.get(f"{key}_score" if key else "score")
@@ -120,17 +142,16 @@ def _grade_rules(report: dict[str, Any]) -> list[Issue]:
         if grade is not None and grade_for(score) != grade:
             issues.append(Issue("grade-mismatch", "", f"оценка {label}"))
         # A means "checked and clean": an unseen page or DNS keeps both grades at B at
-        # most, and so does a quarter of the checks not run for the overall one.
-        gap = any(str(r).startswith("не удалось проверить") for r in incomplete_reasons)
-        if (unseen or (key and gap)) and score > UNSEEN_CAP:
+        # most, and so does any reported coverage gap for the overall one.
+        if (unseen or (key and incomplete_reasons)) and score > UNSEEN_CAP:
             issues.append(Issue("incomplete-top", "", f"оценка неполная, а {label}"))
 
-    # The overall grade counts a failed check with advice as a high problem (advice.py).
+    # Missing advice doesn't reduce the severity of a failed check.
     overall = report.get("overall_score")
     worst = {
         c.get("status")
         for c in report.get("checks", [])
-        if c.get("recommendation") and c.get("id") not in SECOND_ORDER and not c.get("accepted")
+        if c.get("id") not in SECOND_ORDER and not c.get("accepted")
     }
     if overall is not None and "fail" in worst and overall > 100 - OVERALL_PENALTY[Severity.HIGH]:
         issues.append(Issue("fail-top", "", f"есть проблема, а общая оценка {overall}"))
@@ -147,22 +168,49 @@ def _grade_rules(report: dict[str, Any]) -> list[Issue]:
             )
     # The overall score is recounted in full only for reports of this very version: the
     # weights of older versions were different.
-    if overall is not None and report.get("tool_version") == __version__:
+    if (
+        overall is not None
+        and report.get("tool_version") == __version__
+        and report.get("schema_version") == SCHEMA_VERSION
+    ):
         recount = _recount_overall(report)
         if recount is not None and recount != overall:
             issues.append(Issue("score-mismatch", "", f"общая {overall}, по проверкам {recount}"))
     return issues
 
 
+def _coverage_report(data: dict[str, Any]) -> Report:
+    """Rebuild the coverage inputs from the measurements, never from a published score."""
+    from suveren.models import Category, Dependency, Report
+
+    model = Report(target=str(data.get("target") or ""), facts=dict(data.get("facts") or {}))
+    for dep in data.get("dependencies", []):
+        if not isinstance(dep, dict):
+            continue
+        try:
+            category = Category(dep.get("category"))
+        except (ValueError, TypeError):
+            continue
+        country = dep.get("country")
+        model.dependencies.append(
+            Dependency(
+                category,
+                str(dep.get("service") or ""),
+                country if isinstance(country, str) else None,
+                "",
+            )
+        )
+    return model
+
+
 def _recount_overall(data: dict[str, Any]) -> int | None:
     """The overall score of a JSON report, counted again from its checks and findings."""
     from suveren.advice import overall_score
     from suveren.checks import Check, Status
-    from suveren.models import Category, Finding, Report, Severity
+    from suveren.models import Category, Finding, Severity
 
     try:
-        report = Report(target=str(data.get("target") or ""))
-        report.facts = dict(data.get("facts") or {})
+        report = _coverage_report(data)
         report.findings = [
             Finding(
                 Category(f["category"]),

@@ -10,7 +10,7 @@ import contextlib
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from urllib.parse import unquote, urldefrag, urljoin, urlsplit
+from urllib.parse import unquote
 
 import httpx
 
@@ -18,10 +18,10 @@ from suveren.admarking import ad_marking_check
 from suveren.checks import GROUP_152, Check, Evidence, Status, asked, source
 from suveren.collect import bot_wall
 from suveren.collect import page_problem as detect_page_problem
-from suveren.crawl import MAX_HTML_CHARS, FetchedPage, get_once_more
+from suveren.crawl import MAX_HTML_CHARS, FetchedPage, get_once_more, same_page_site
 from suveren.discover import discover_inns, is_requisites_path
 from suveren.errors import ModuleError, describe
-from suveren.inn import find_inns, own_ad_inns
+from suveren.inn import drop_third_party, find_inns, own_ad_inns
 from suveren.leaks import inline_scripts
 from suveren.logins import (
     LoginEvidence,
@@ -29,10 +29,12 @@ from suveren.logins import (
     find_login_page,
     login_check,
     short_path,
+    unresolved_login,
 )
 from suveren.metanote import meta_note_check
 from suveren.models import Category, Dependency
-from suveren.page import Form, FormInput, Link, Page, page_code, parse_page
+from suveren.net import BODY_LIMIT_REACHED, PACKED_HEADER
+from suveren.page import Form, FormInput, Link, Page, active_markup, page_code, parse_page
 from suveren.pdpolicy import (
     REALITY_TITLE,
     ConsentFinding,
@@ -44,11 +46,18 @@ from suveren.pdpolicy import (
     implied_in_document,
     individual_operator,
     policy_content,
+    policy_identifies_site,
     policy_reality,
 )
 from suveren.recommend import recommendation_check
 from suveren.registries import RKN_SOURCE, RknOperator, rkn_operator
-from suveren.utils import registrable_domain
+from suveren.utils import (
+    defrag_url,
+    join_url,
+    registrable_domain,
+    split_url,
+    url_host,
+)
 
 _PLATFORM_DOMAINS = frozenset(
     {
@@ -104,7 +113,7 @@ _COOKIE_CONTEXT = re.compile(_COOKIE_VERBS + r"|accept|we use|site uses", re.IGN
 # In a script only Russian words count: its code says "accept" and "cookie" on its own.
 _COOKIE_CONTEXT_CODE = re.compile(_COOKIE_VERBS, re.IGNORECASE)
 _COOKIE_WINDOW = 150  # a notice is a sentence or two
-# Visitor-tracking categories: they set cookies whatever the provider's country.
+# Visitor-tracking categories: signatures are not proof that cookies were set.
 _TRACKING = frozenset({Category.ANALYTICS, Category.ADS, Category.CHAT})
 # Who receives visitor data as a third party, and who sets cookies, for policy claims.
 _THIRD_PARTIES = frozenset({Category.ANALYTICS, Category.ADS, Category.CHAT, Category.SOCIAL})
@@ -127,6 +136,7 @@ class PolicyInfo:
     # The link works but the text could not be read (bot wall, JS shell).
     unreadable: str | None = None
     scripted: bool = True  # the page has scripts that may draw the text
+    document_url: str | None = None  # final URL, including redirects
 
 
 @dataclass(slots=True)
@@ -182,13 +192,15 @@ def find_policy_link(links: list[Link], base: str) -> str | None:
     is not), and the site's own policy beats a third party's (a map widget often
     links to Yandex's policy).
     """
-    site = registrable_domain(urlsplit(base).hostname or "")
+    site = registrable_domain(url_host(base))
     scored: list[tuple[bool, int, str]] = []
     for link in links:
         href = link.href.strip()
         if not href or href.startswith(("#", "javascript:", "mailto:", "tel:")):
             continue
         text = link.text.lower()
+        if re.match(r"^(?:я )?(?:даю )?согласи[ея] (?:на|с) обработк", text):
+            continue
         score = 0
         if _PD_PHRASE.search(text):
             score += 3
@@ -200,8 +212,10 @@ def find_policy_link(links: list[Link], base: str) -> str | None:
             continue  # the URL alone (/personal/, /premium/) is not evidence
         if _POLICY_HREF.search(href):
             score += 1
-        url = urljoin(base, href)
-        domain = registrable_domain(urlsplit(url).hostname or "")
+        url = join_url(base, href)
+        if url is None:
+            continue
+        domain = registrable_domain(url_host(url))
         own = domain == site
         if not own and domain in _PLATFORM_DOMAINS:
             continue  # a widget's own policy (Yandex Maps, Google) is not the site's
@@ -220,8 +234,35 @@ def find_legal_link(links: list[Link], base: str) -> tuple[str, str] | None:
         if not href or href.startswith(("#", "javascript:", "mailto:", "tel:")):
             continue
         if _LEGAL_TEXT.search(link.text) or (_LEGAL_HREF.search(href) and link.text.strip()):
-            return urljoin(base, href), link.text.strip() or href
+            joined = join_url(base, href)
+            if joined is None:
+                continue
+            return joined, link.text.strip() or href
     return None
+
+
+_SIGN_IN = re.compile(
+    r"(?<![\w-])(?:login|log[- ]?in|sign[- ]?in|войти|вход)(?![\w-])",
+    re.IGNORECASE,
+)
+_SIGN_UP = re.compile(
+    r"(?<![\w-])(?:signup|sign[- ]up|register|регистраци\w*|зарегистрир\w*|"
+    r"создать (?:аккаунт|уч[её]тную запись))(?![\w-])",
+    re.IGNORECASE,
+)
+
+
+def _sign_in_form(form: Form, fields: list[FormInput]) -> bool:
+    passwords = [i for i in fields if i.type == "password"]
+    if not passwords:
+        return False
+    intent = f"{form.action} {form.text}"
+    if _SIGN_UP.search(intent) or any("new-password" in i.autocomplete.split() for i in passwords):
+        return False
+    return bool(
+        _SIGN_IN.search(intent)
+        or any("current-password" in i.autocomplete.split() for i in passwords)
+    )
 
 
 def pd_forms(page: Page) -> list[Form]:
@@ -231,8 +272,8 @@ def pd_forms(page: Page) -> list[Form]:
         fields = [i for i in form.inputs if i.type not in ("hidden", "submit", "button", "image")]
         if not fields:
             continue
-        if any(i.type == "password" for i in fields):
-            continue  # sign-in form: the account already exists
+        if _sign_in_form(form, fields):
+            continue  # clearly an existing-account sign-in, not registration
         # A search box, alone or with lists to narrow it, is a catalog filter: exoway.ru's
         # people search hints "Имя, город, интересы" and has city and sort lists.
         if any(_search_box(i) for i in fields) and all(
@@ -241,7 +282,7 @@ def pd_forms(page: Page) -> list[Form]:
             continue
         if any(
             (i.type in ("email", "tel") or _PD_FIELD.search(f"{i.name} {i.hint}"))
-            and not _NOT_PD_FIELD.search(i.name)
+            and not _irrelevant_field(i)
             for i in fields
         ):
             result.append(form)
@@ -258,25 +299,76 @@ def _search_box(i: FormInput) -> bool:
 # "SignInBySms" for a phone (citilink.ru).
 # "name" and "tel" also sit in the names of things: tutu.ru's ticket search has
 # city_name_from, a hotel search has hotel_name.
-_NOT_PD_FIELD = re.compile(
-    r"card|gift|promo|coupon|otp|sms|cvv|cvc|captcha|amount|qty|quantity|"
-    r"city|town|station|airport|country|region|hotel|product|goods|item|file",
-    re.IGNORECASE,
+_NOT_PD_TOKENS = frozenset(
+    [
+        "card",
+        "gift",
+        "giftcard",
+        "promo",
+        "promocode",
+        "coupon",
+        "otp",
+        "sms",
+        "cvv",
+        "cvc",
+        "captcha",
+        "amount",
+        "qty",
+        "quantity",
+        "city",
+        "town",
+        "station",
+        "airport",
+        "country",
+        "region",
+        "hotel",
+        "product",
+        "goods",
+        "item",
+        "file",
+        "filename",
+        "upload",
+    ]
 )
+
+
+def _irrelevant_field(field: FormInput) -> bool:
+    if field.type in {"file", "search", "password"}:
+        return True
+    # Skip named concepts, not substrings: profile_email is not a file input.
+    name = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", field.name)
+    return bool(_NOT_PD_TOKENS.intersection(re.findall(r"[a-z0-9]+", name.lower())))
+
+
 _FIRST_STEP = re.compile(
     r"(?<!\w)(?:продолжить|далее|получить код|отправить код|выбрать станцию|next|continue)(?!\w)",
     re.IGNORECASE,
 )
 
 
-def _unique_forms(located: list[tuple[str, Form]]) -> list[tuple[str, Form]]:
-    """A header or footer form repeats on every page; count it once (first page wins)."""
-    seen: set[tuple[str, tuple[str, ...]]] = set()
+def _unique_forms(
+    located: list[tuple[str, Form]], page_urls: dict[str, str], nearby: set[str]
+) -> list[tuple[str, Form]]:
+    """Coalesce shared markup unless the action or consent evidence differs."""
+    seen: set[
+        tuple[str, str, tuple[str, ...], bool, tuple[tuple[str, str, str, str, bool, bool], ...]]
+    ] = set()
     unique = []
     for path, form in located:
+        # Keep a real action distinct, resolving relative actions against each page.
+        # A missing/blank action is a shared-markup observation, not a known target.
+        raw_action = form.action.strip()
+        action = (join_url(page_urls[path], raw_action) or raw_action) if raw_action else ""
         signature = (
-            form.action.split("?", 1)[0].rstrip("/"),
-            tuple(sorted(f"{i.type}:{i.name}" for i in form.inputs if i.type != "hidden")),
+            action,
+            form.text,
+            tuple(form.statements),
+            not _form_has_consent(form) and path in nearby,
+            tuple(
+                (i.type, i.name, i.hint, i.label, i.checked, i.required)
+                for i in form.inputs
+                if i.type != "hidden"
+            ),
         )
         if signature not in seen:
             seen.add(signature)
@@ -285,12 +377,13 @@ def _unique_forms(located: list[tuple[str, Form]]) -> list[tuple[str, Form]]:
 
 
 def has_cookie_notice(html: str) -> bool:
-    """A cookie banner: a known widget in the code, or a notice in what a visitor reads,
-    or the text of one inside a script that shows it later.
+    """Static evidence of a possible notice; does not establish that it was displayed.
+    Includes a widget marker, candidate text or the text of a scripted notice.
 
     The raw HTML is not searched as a whole: there "cookie" is document.cookie of any
     counter, "accept" is accept-charset of a form, and a page with either next to
     "мы используем…" about anything was "showing a notice"."""
+    html = active_markup(html)
     if _COOKIE_WIDGETS.search(page_code(html, links=False)):
         return True
     for text, context in (
@@ -320,7 +413,8 @@ _DOCUMENT_PATH = re.compile(
 def notice_pages(data: ComplianceInput, html: str) -> list[str]:
     """HTML of the pages where a cookie banner is looked for: the home page and the
     inner pages, without the site's legal documents."""
-    policy = urlsplit(data.policy.url or "").path
+    parts = split_url(data.policy.url or "")
+    policy = parts.path if parts is not None else ""
     return [html] + [
         h for path, h, _ in data.extra if path != policy and not _DOCUMENT_PATH.search(path)
     ]
@@ -335,25 +429,26 @@ class _Seen:
     pages_checked: int
     foreign_visitor: list[Dependency]
     tracking: list[Dependency]
+    consent_nearby: set[str]
 
 
 def _seen(data: ComplianceInput) -> _Seen:
-    page = data.page
-    located = _unique_forms(
-        [("главная", f) for f in pd_forms(page)]
-        + [(path, f) for path, _, extra in data.extra for f in pd_forms(extra)]
-    )
+    pages = [("главная", data.page), *((path, pg) for path, _, pg in data.extra)]
+    base = data.final_url or ""
+    urls = {"главная": base, **{path: join_url(base, path) or base for path, _, _ in data.extra}}
+    nearby = {path for path, pg in pages if _CONSENT_NEARBY.search(pg.text)}
+    located = _unique_forms([(path, f) for path, pg in pages for f in pd_forms(pg)], urls, nearby)
     forms = [f for _, f in located]
     pages_checked = 1 + len(data.extra)
     foreign_visitor = [d for d in data.deps if d.foreign and d.category.info.visitor_data]
     tracking = [d for d in data.deps if d.category in _TRACKING]
-    return _Seen(located, forms, pages_checked, foreign_visitor, tracking)
+    return _Seen(located, forms, pages_checked, foreign_visitor, tracking, nearby)
 
 
 def evaluate(data: ComplianceInput, html: str) -> list[Check]:
     """The 152-ФЗ checks, section by section, in the order the report shows them."""
     seen = _seen(data)
-    checks = _policy_checks(data, html, seen)
+    checks = _policy_checks(data, seen)
     checks += _form_consent_checks(data, seen)
 
     # 2a. Consent drawn up separately from other documents.
@@ -377,7 +472,45 @@ def evaluate(data: ComplianceInput, html: str) -> list[Check]:
     return checks
 
 
-def _policy_checks(data: ComplianceInput, html: str, seen: _Seen) -> list[Check]:
+def _requisites_text(data: ComplianceInput) -> list[str]:
+    return [
+        page.text
+        for path, _, page in data.extra
+        if is_requisites_path(path) and not _DOCUMENT_PATH.search(path)
+    ]
+
+
+def _site_inn(data: ComplianceInput) -> str | None:
+    # Independent evidence: the document cannot establish its own relevance.
+    if data.inn_from_ad:
+        return None
+    own = {url_host(data.final_url or "")}
+    home = data.page.text if not data.page_problem else ""
+    return next(
+        iter(drop_third_party(find_inns(" ".join([home, *_requisites_text(data)])), own)), None
+    )
+
+
+def _external_policy_host(data: ComplianceInput) -> str:
+    url = data.policy.document_url or data.policy.url or ""
+    if not url or same_page_site(data.final_url or "", url):
+        return ""
+    return url_host(url)
+
+
+def _trusted_policy_text(data: ComplianceInput) -> str:
+    policy = data.policy
+    if not policy.fetched or policy.error or policy.unreadable or policy.is_pdf:
+        return ""
+    if not _external_policy_host(data):
+        return policy.text
+    host = url_host(data.final_url or "")
+    if host and policy_identifies_site(policy.text, {host}, _site_inn(data)):
+        return policy.text
+    return ""
+
+
+def _policy_checks(data: ComplianceInput, seen: _Seen) -> list[Check]:
     """The policy: published, readable, what it says and whether the site matches it."""
     checks: list[Check] = []
     page, forms, tracking = data.page, seen.forms, seen.tracking
@@ -385,19 +518,38 @@ def _policy_checks(data: ComplianceInput, html: str, seen: _Seen) -> list[Check]
 
     # 1. Policy published.
     policy = data.policy
+    own_host = url_host(data.final_url or "")
+    own = {registrable_domain(own_host)} if own_host else set()
+    actual_host = _external_policy_host(data)
+    site_inn = _site_inn(data)
+    if policy.fetched and actual_host and not _trusted_policy_text(data):
+        why = (
+            f"Документ доступен на внешнем домене {actual_host}, но не подтверждено, "
+            "что он описывает проверяемый сайт или его оператора."
+        )
+        return [
+            Check(
+                GROUP_152,
+                title,
+                Status.UNKNOWN,
+                why,
+                "Сверьте домен и реквизиты оператора в документе.",
+                link=policy.url,
+            )
+            for title in (
+                "Политика обработки персональных данных",
+                "Содержание политики",
+                REALITY_TITLE,
+            )
+        ]
     if policy.url is None:
         checks.append(
             Check(
                 GROUP_152,
                 "Политика обработки персональных данных",
-                # Unproven if the sign-in page, where the link sometimes is, was a bot wall,
-                # or without a browser: footers added by scripts (mos.ru) are not in the HTML.
-                # The duty to publish it on the site is for an operator collecting data
-                # through the site (152-ФЗ, ст. 18.1 ч. 2): with no form or counter seen,
-                # that is not proven either.
-                Status.FAIL
-                if data.rendered and not data.login_blocked and (forms or tracking)
-                else Status.WARN,
+                # A bounded sample, even in a browser, does not prove that the document
+                # was not published. Do not treat it as an established violation.
+                Status.WARN,
                 "На проверенных страницах нет ссылки на политику обработки персональных данных."
                 + (
                     ""
@@ -453,28 +605,53 @@ def _policy_checks(data: ComplianceInput, html: str, seen: _Seen) -> list[Check]
             )
         )
     else:
+        content = None
+        if policy.fetched and not policy.is_pdf and not policy.unreadable:
+            content = policy_content(policy.text, bool(foreign_visitor), policy.scripted)
+        subject = bool(
+            re.search(r"персональн\w*\s+данн|конфиденциальност|privacy policy", policy.text, re.I)
+        )
+        verified = policy.fetched and (
+            policy.is_pdf or bool(subject and content and content.status is not Status.UNKNOWN)
+        )
+        if policy.is_pdf and policy.fetched:
+            details = "По ссылке доступен PDF. Его содержание не проверялось."
+        elif verified:
+            details = "Ссылка открылась и содержит текст о конфиденциальности или обработке данных."
+        elif policy.unreadable:
+            details = f"Ссылка найдена, но документ не удалось прочитать: {policy.unreadable}."
+        else:
+            details = "Ссылка найдена, но публикацию текста политики подтвердить не удалось."
         checks.append(
             Check(
                 GROUP_152,
                 "Политика обработки персональных данных",
-                Status.OK,
-                "Политика опубликована"
-                + (
-                    " (PDF)."
-                    if policy.is_pdf
-                    else f", но прочитать текст не удалось: {policy.unreadable}."
-                    if policy.unreadable
-                    else "."
-                ),
+                Status.OK if verified else Status.UNKNOWN,
+                details,
                 link=policy.url,
+                evidence=evidence(data, seen.located, "SUV-PD-001"),
             )
         )
-        if policy.fetched and not policy.is_pdf and not policy.unreadable:
-            content = policy_content(policy.text, bool(foreign_visitor), policy.scripted)
+        if content is None or (not subject and content.status is not Status.UNKNOWN):
+            checks.append(
+                Check(
+                    GROUP_152,
+                    "Содержание политики",
+                    Status.UNKNOWN,
+                    "Содержание документа по найденной ссылке не проверено.",
+                    link=policy.url,
+                )
+            )
+            checks.append(
+                Check(
+                    GROUP_152,
+                    REALITY_TITLE,
+                    Status.UNKNOWN,
+                    "Текст политики не подтверждён: сравнить её с наблюдениями не удалось.",
+                )
+            )
+        else:
             checks.append(content)
-            site = " ".join([html, *(h for _, h, _ in data.extra)])
-            site_inns = [] if data.inn_from_ad else find_inns(site)
-            hosts = {urlsplit(u).hostname or "" for u in (data.final_url, policy.url) if u}
             checks.append(
                 # A text that was not read (drawn by a script, or a page that only links
                 # to the policy) says nothing about cookies, and proves nothing by that.
@@ -494,8 +671,8 @@ def _policy_checks(data: ComplianceInput, html: str, seen: _Seen) -> list[Check]
                     _names(foreign_visitor),
                     _names(d for d in data.deps if d.category in _COOKIE_SETTERS),
                     collected=collected(forms),
-                    site_inn=site_inns[0] if site_inns else None,
-                    own={registrable_domain(h) for h in hosts if h},
+                    site_inn=site_inn,
+                    own=own,
                     cookie_doc=any(
                         cookie_doc_link(pg.links, data.final_url or "", policy.url)
                         for pg in [page, *(p for _, _, p in data.extra)]
@@ -508,7 +685,7 @@ def _policy_checks(data: ComplianceInput, html: str, seen: _Seen) -> list[Check]
 def _form_consent_checks(data: ComplianceInput, seen: _Seen) -> list[Check]:
     """Consent to processing in the forms that collect personal data."""
     checks: list[Check] = []
-    page, located, forms = data.page, seen.located, seen.forms
+    located, forms = seen.located, seen.forms
     pages_checked = seen.pages_checked
 
     # 2. Consent in forms.
@@ -530,24 +707,14 @@ def _form_consent_checks(data: ComplianceInput, seen: _Seen) -> list[Check]:
     else:
         # Consent text often sits right under the form rather than inside <form>; when the
         # page mentions it, the form is "probably fine" rather than a clear failure.
-        page_texts = {"главная": page.text, **{p: pg.text for p, _, pg in data.extra}}
         missing = [(p, f) for p, f in located if not _form_has_consent(f)]
-        unseen = [(p, f) for p, f in missing if not _CONSENT_NEARBY.search(page_texts.get(p, ""))]
+        unseen = [(p, f) for p, f in missing if p not in seen.consent_nearby]
         # The first step of a multi-step form ("Отправим СМС… Продолжить") often shows the
         # consent on a later step that plain HTML does not have: not a proven failure.
         steps = [(p, f) for p, f in unseen if _FIRST_STEP.search(f.text)]
         hard = [x for x in unseen if x not in steps]
         soft = [(p, f) for p, f in missing if (p, f) not in unseen]
-        prechecked = [
-            f
-            for f in forms
-            if any(
-                i.type == "checkbox"
-                and i.checked
-                and not _MARKETING_BOX.search(f"{i.name} {i.hint}")
-                for i in f.inputs
-            )
-        ]
+        prechecked = [f for f in forms if _consent_prechecked(f)]
         if steps and not hard:
             where = ", ".join(dict.fromkeys(p for p, _ in steps))
             checks.append(
@@ -613,7 +780,8 @@ def _form_consent_checks(data: ComplianceInput, seen: _Seen) -> list[Check]:
                     GROUP_152,
                     "Согласие на обработку в формах",
                     Status.OK,
-                    f"Форм с персональными данными: {len(forms)}, во всех есть согласие.",
+                    f"Форм с полями для персональных данных: {len(forms)}. В каждой найдены "
+                    "признаки запроса согласия; факт и действительность согласия не проверялись.",
                 )
             )
     return checks
@@ -632,8 +800,11 @@ def _cookie_checks(data: ComplianceInput, html: str, seen: _Seen) -> list[Check]
                 Check(
                     GROUP_152,
                     "Уведомление о cookies",
-                    Status.OK,
-                    f"Сайт использует {names} и показывает уведомление о cookies.",
+                    Status.UNKNOWN,
+                    f"В коде найдены признаки {names} и уведомления о cookies. "
+                    "Показ баннера посетителю и установку cookies не проверяли.",
+                    "Откройте сайт в новом профиле браузера и проверьте, виден ли баннер.",
+                    evidence=_dep_evidence(tracking),
                 )
             )
         else:
@@ -642,7 +813,8 @@ def _cookie_checks(data: ComplianceInput, html: str, seen: _Seen) -> list[Check]
                     GROUP_152,
                     "Уведомление о cookies",
                     Status.WARN,
-                    f"Сайт использует {names}, но уведомление о cookies не найдено. По позиции "
+                    f"Найдены признаки {names}, но в проверенных страницах уведомление "
+                    "о cookies не найдено. По позиции "
                     "Роскомнадзора данные метрических сервисов могут быть персональными данными."
                     + (
                         ""
@@ -650,7 +822,8 @@ def _cookie_checks(data: ComplianceInput, html: str, seen: _Seen) -> list[Check]
                         else " Без браузера не виден баннер, который показывает скрипт: "
                         "перепроверьте в режиме --browser."
                     ),
-                    "Добавьте баннер с уведомлением о cookies и ссылкой на политику.",
+                    "Проверьте первый визит в чистом профиле. Если уведомления нет, "
+                    "добавьте его со ссылкой на политику.",
                 )
             )
     return checks
@@ -669,10 +842,10 @@ def _transfer_checks(seen: _Seen) -> list[Check]:
                 GROUP_152,
                 "Трансграничная передача данных",
                 Status.WARN,
-                f"Данные посетителей уходят иностранным сервисам: {names}.",
-                "Уведомите Роскомнадзор о трансграничной передаче до её начала, отдельно от "
-                "уведомления об обработке (152-ФЗ, ст. 12 ч. 3, с 1 марта 2023 года), или "
-                "замените сервисы на российские.",
+                f"Найдены признаки подключения иностранных сервисов: {names}. "
+                "Сам факт передачи персональных данных не установлен.",
+                "Сверьте реальные запросы и получателей данных. Если подтвердится "
+                "трансграничная передача, проверьте применимые требования к уведомлению.",
             )
         )
     else:
@@ -681,148 +854,52 @@ def _transfer_checks(seen: _Seen) -> list[Check]:
                 GROUP_152,
                 "Трансграничная передача данных",
                 Status.OK,
-                "Скрипты иностранных сервисов, получающие данные посетителей, не найдены.",
+                "На просмотренных страницах признаки известных иностранных сервисов "
+                "не найдены. Сам факт передачи данных не проверялся.",
             )
         )
     return checks
-
-
-_STORAGE_LAW = (
-    "при сборе данных граждан РФ записывать и хранить их в базах за рубежом нельзя "
-    "(152-ФЗ, ст. 18 ч. 5 в ред. от 01.07.2025). Исключения — случаи ст. 6 ч. 1 п. 2, 3, 4, "
-    "8: обработка по международному договору или закону (например, бронирование билетов на "
-    "международные рейсы), правосудие, госуслуги, работа журналистов и СМИ."
-)
-
-
-def _storage_advice(*, sure: bool, forms: bool) -> str:
-    """Advice of SUV-PD-007. A move is advised outright only when forms send data to a
-    server known to be abroad; a page without forms or a doubtful place gets the
-    condition said first (external review, 30.11: a static documentation page was told
-    to move "the site and the database")."""
-    if sure:
-        return f"Перенесите сайт и базу данных к российскому провайдеру: {_STORAGE_LAW}"
-    if not forms:
-        return (
-            "Форм сбора данных на проверенных страницах нет. Если сайт всё же собирает "
-            "персональные данные (личный кабинет, заказы, формы на других страницах), "
-            f"база с ними должна быть в России: {_STORAGE_LAW}"
-        )
-    return (
-        "Уточните у хостинга, где стоит сервер; если за рубежом, перенесите сайт и базу "
-        f"данных к российскому провайдеру: {_STORAGE_LAW}"
-    )
 
 
 def _storage_checks(data: ComplianceInput, seen: _Seen) -> list[Check]:
-    """Where the site's server, and so its database, stands."""
-    checks: list[Check] = []
-    forms = seen.forms
-
-    # 5. Localisation of databases.
+    """The visible endpoint is not evidence of where a database is located."""
     hosting = [d for d in data.deps if d.category is Category.HOSTING]
-    # Where the server stands when the geolocation database knows it, else the network
-    # owner's country; CDN addresses are not hosting and get no place (analyze.py).
     placed = [d for d in hosting if d.located]
-    places = [source(asked(NETWORKS_SOURCE))] + [
+    abroad = [d for d in placed if d.stored_abroad]
+    unplaced = [d for d in hosting if not d.located]
+    places = [
         source(origin) for origin in dict.fromkeys(d.located_by for d in placed if d.located_by)
     ]
-    unplaced = len(placed) < len(hosting)
-    by_owner = (
-        (" Для части серверов страна" if placed else " Страна")
-        + " — по владельцу сети: где физически стоит сервер, не проверено."
-        if unplaced
-        else ""
-    )
-    if any(d.stored_abroad for d in hosting):
-        where = ", ".join(_place(d) for d in hosting if d.stored_abroad)
-        # Only the geolocation database says "abroad" while the network is Russian: the
-        # sources disagree, and the gravest finding of the section needs more than that.
-        abroad = [d for d in hosting if d.stored_abroad]
-        disputed = all(d.place_disputed or d.place_unconfirmed for d in abroad)
-        unconfirmed = any(d.place_unconfirmed for d in abroad)
-        # FAIL needs the data to land on that server: a form posting to the site itself.
-        # A form sent elsewhere (a Russian CRM, a form service) keeps its base there.
-        here = [f for f in forms if _posts_to_site(f.action, data.final_url)]
-        away = sorted({urlsplit(f.action).hostname or "" for f in forms if f not in here})
-        if here:
-            about = (
-                " На нём есть формы сбора данных, и они отправляются на этот же сайт: если "
-                "заявки сохраняются на этом сервере, база с персональными данными находится "
-                "за рубежом."
-            )
-        elif forms:
-            about = (
-                f" Формы с данными отправляются на {', '.join(away)}: база, вероятно, там. "
-                "Проверьте, где хранятся заявки."
-            )
-        else:
-            about = ""
-        if disputed and unconfirmed:
-            head = (
-                f"Сервер за рубежом только по базе расположения серверов (DB-IP): {where}. "
-                "Владельца сети определить не удалось, а на адресах CDN и защиты от DDoS "
-                "такие базы называют страну узла, а не сервера с данными. Уточните у "
-                "хостинга, в какой стране стоит сервер."
-            )
-            about = about.replace("база с персональными данными находится за рубежом", (
-                "и сервер действительно за рубежом, база с персональными данными там же"
-            ))  # fmt: skip
-        elif disputed:
-            head = (
-                f"Источники расходятся: {where}. Сеть принадлежит российской компании, а "
-                "база расположения серверов (DB-IP) ставит сервер за рубежом; на облачных "
-                "адресах такие базы ошибаются. Уточните у хостинга, в какой стране стоит "
-                "сервер."
-            )
-            about = about.replace("база с персональными данными находится за рубежом", (
-                "и сервер действительно за рубежом, база с персональными данными там же"
-            ))  # fmt: skip
-        else:
-            sure = ", ".join(_place(d) for d in hosting if d.stored_abroad and not d.place_disputed)
-            head = f"Сайт размещён за рубежом: {sure}."
-        checks.append(
-            Check(
-                GROUP_152,
-                "Хранение данных в России",
-                Status.FAIL if here and not disputed else Status.WARN,
-                head + about + by_owner,
-                _storage_advice(sure=bool(here) and not disputed, forms=bool(forms)),
-                evidence=places,
-            )
-        )
-    elif hosting and all(d.stored_abroad is False for d in hosting):
-        foreign_owner = ", ".join(f"{d.service} ({d.country_ru})" for d in placed if d.foreign)
-        checks.append(
-            Check(
-                GROUP_152,
-                "Хранение данных в России",
-                Status.OK,
-                "Сервер сайта в России"
-                + (" по базе расположения серверов." if placed else ".")
-                + (
-                    f" Сеть принадлежит иностранной компании — {foreign_owner}, но сервер "
-                    "стоит в России."
-                    if foreign_owner
-                    else ""
-                )
-                + by_owner,
-                evidence=places,
-            )
-        )
+    places.extend(_dep_evidence(hosting))
+    notes = []
+    if placed:
+        notes.append(f"Геолокация видимых адресов: {', '.join(_place(d) for d in placed)}.")
+    elif hosting:
+        notes.append("Физическое расположение по владельцу сети определить нельзя.")
+    elif any(d.category is Category.CDN for d in data.deps):
+        notes.append("За CDN расположение исходного сервера не видно.")
     else:
-        checks.append(
-            Check(
-                GROUP_152,
-                "Хранение данных в России",
-                Status.UNKNOWN,
-                "Не удалось определить, где находится сервер (например, сайт за CDN)."
-                if hosting or any(d.category is Category.CDN for d in data.deps)
-                else "Не удалось определить, где находится сервер: IP-адреса сайта не получены.",
-                "Убедитесь, что база с персональными данными хранится в России.",
-            )
+        notes.append("Адреса серверов сайта для геолокации не получены.")
+    if unplaced and placed:
+        notes.append("Для части адресов геолокация не получена.")
+    if abroad:
+        notes.append(
+            "Геобаза указывает на зарубежный адрес; это не подтверждает, где хранится база."
         )
-    return checks
+    if seen.forms:
+        notes.append("Найдены формы с полями для персональных данных.")
+    notes.append("Хранение базы персональных данных снаружи не проверялось.")
+
+    return [
+        Check(
+            GROUP_152,
+            "Хранение данных в России",
+            Status.WARN if abroad else Status.UNKNOWN,
+            " ".join(notes),
+            "Сверьте реальное место хранения базы и путь заявок с администратором сайта.",
+            evidence=places,
+        )
+    ]
 
 
 def _encryption_checks(data: ComplianceInput, seen: _Seen) -> list[Check]:
@@ -852,12 +929,12 @@ def _encryption_checks(data: ComplianceInput, seen: _Seen) -> list[Check]:
                 GROUP_152,
                 "Защищённое соединение",
                 Status.FAIL if forms else Status.WARN,
-                "Сайт открывается без HTTPS: данные из форм передаются в открытом виде."
+                "Проверенная страница с формой открылась по HTTP: страница не защищена "
+                "при передаче. Данные не вводили и формы не отправляли."
                 if forms
-                else "Сайт открывается без HTTPS: форм на проверенных страницах нет, но адрес "
-                "посетителя, cookies и всё, что он введёт на других страницах, передаются в "
-                "открытом виде.",
-                "Включите HTTPS и перенаправление с HTTP.",
+                else "Проверенная страница открылась по HTTP, без шифрования. На проверенных "
+                "страницах форм с персональными данными не найдено.",
+                "Проверьте HTTPS и настройте перенаправление с HTTP.",
             )
         )
     elif insecure_forms:
@@ -909,11 +986,7 @@ def evidence(
                 f"Форма на странице {where}",
                 f"поля: {_fields(form)}; согласие рядом: "
                 + ("есть" if _form_has_consent(form) else "нет")
-                + (
-                    "; галочка уже стоит"
-                    if any(i.checked for i in form.inputs if i.type == "checkbox")
-                    else ""
-                ),
+                + ("; галочка уже стоит" if _consent_prechecked(form) else ""),
             )
             for where, form in located[:_SHOWN_EVIDENCE]
         ]
@@ -937,14 +1010,6 @@ def _place(dep: Dependency) -> str:
     if dep.located and dep.located != dep.country:
         return f"{dep.service} ({dep.country_text})"
     return f"{dep.service} ({dep.located_ru or dep.country_ru})"
-
-
-def _posts_to_site(action: str, base: str | None) -> bool:
-    """A form sent to the site itself: no action, a relative one or the site's domain.
-    One sent by a script (no action) is counted here: where it goes can't be seen."""
-    host = urlsplit(urljoin(base or "", action)).hostname or ""
-    site = urlsplit(base or "").hostname or ""
-    return not host or not site or registrable_domain(host) == registrable_domain(site)
 
 
 def _fields(form: Form) -> str:
@@ -985,24 +1050,49 @@ def collected(forms: list[Form]) -> list[str]:
     found = set()
     for form in forms:
         for i in form.inputs:
+            if _irrelevant_field(i):
+                continue
             if i.type in ("tel", "email"):
                 found.add("phone" if i.type == "tel" else "email")
                 continue
             if i.type not in ("text", ""):
                 continue
             hint = f"{i.name} {i.hint}"
-            if _NOT_PD_FIELD.search(i.name):
-                continue
             found |= {kind for kind, rx in _ASKS if rx.search(hint)}
     return [k for k in ("phone", "email", "name") if k in found]
 
 
+def _consent_checkbox(field: FormInput) -> bool:
+    return field.type == "checkbox" and bool(
+        field.label
+        and _CONSENT_TEXT.search(field.label)
+        and not _MARKETING_BOX.search(f"{field.name} {field.hint} {field.label}")
+    )
+
+
+def _consent_statement(form: Form) -> bool:
+    # Link titles and unrelated checkboxes are not an affirmative statement.
+    return any(
+        _CONSENT_NEARBY.search(sentence)
+        and _CONSENT_TEXT.search(sentence)
+        and not _MARKETING_BOX.search(sentence)
+        for sentence in form.statements or [form.text]
+    )
+
+
 def _form_has_consent(form: Form) -> bool:
-    if any(i.type == "checkbox" for i in form.inputs) and _CONSENT_TEXT.search(form.text):
-        return True
-    # A statement ("нажимая кнопку, вы соглашаетесь с политикой"), not any mention of
-    # personal data: "мы не храним ваши персональные данные" is no consent.
-    return bool(_CONSENT_NEARBY.search(form.text))
+    return any(_consent_checkbox(i) for i in form.inputs) or _consent_statement(form)
+
+
+def _consent_prechecked(form: Form) -> bool:
+    fields = [i for i in form.inputs if i.type == "checkbox"]
+    return any(i.checked and _consent_checkbox(i) for i in fields) or (
+        len(fields) == 1
+        and fields[0].checked
+        and not fields[0].label
+        and not _MARKETING_BOX.search(f"{fields[0].name} {fields[0].hint}")
+        and _consent_statement(form)
+    )
 
 
 def _consent_check(data: ComplianceInput, located: list[tuple[str, Form]]) -> Check | None:
@@ -1016,18 +1106,22 @@ def _consent_check(data: ComplianceInput, located: list[tuple[str, Form]]) -> Ch
         if quote:
             findings.append(ConsentFinding(data.login[0], quote, "page"))
     policy = data.policy
-    if policy.text:
-        quote = implied_in_document(policy.text)
+    if policy_text := _trusted_policy_text(data):
+        quote = implied_in_document(policy_text)
         if quote:
             label = f"«{policy.indirect_label}»" if policy.indirect_label else "политика"
             findings.append(ConsentFinding(label, quote, "doc"))
     base = data.final_url or ""
     separate = None
-    for url, page in [(base, data.page), *((urljoin(base, p), pg) for p, _, pg in data.extra)]:
+    pages = [(base, data.page)]
+    pages += [(join_url(base, p) or base, pg) for p, _, pg in data.extra]
+    for url, page in pages:
         link = consent_doc_link(page.links)
         if link:
-            separate = urljoin(url, link.href.strip())
-            break
+            joined = join_url(url, link.href.strip())
+            if joined is not None:
+                separate = joined
+                break
     check = consent_check(findings, separate, len(located))
     if check is not None:
         # The statements as quoted, and the separate consent document if there is one.
@@ -1035,17 +1129,15 @@ def _consent_check(data: ComplianceInput, located: list[tuple[str, Form]]) -> Ch
             Evidence("html", f"Текст ({f.where})", f.quote) for f in findings[:_SHOWN_EVIDENCE]
         ]
         if separate:
-            check.evidence.append(Evidence("url", "Отдельный документ согласия", separate))
+            check.evidence.append(
+                Evidence("url", "Ссылка на возможный документ согласия", separate)
+            )
     return check
-
-
-# Where the server's country comes from: the network its IP address belongs to.
-NETWORKS_SOURCE = "Team Cymru (владельцы сетей IP-адресов)"
 
 
 def _operator_check(data: ComplianceInput) -> Check:
     title = "Реестр операторов персональных данных"
-    if not data.inns and individual_operator(data.policy.text):
+    if not data.inns and individual_operator(_trusted_policy_text(data)):
         return Check(
             GROUP_152,
             title,
@@ -1109,10 +1201,15 @@ def policy_target(
     back on. The link may only be in an inner page's footer, so those are searched too."""
     if not base:
         return None
+    external = None
+    own = registrable_domain(url_host(base))
     for url, candidate in [(base, page), *extras]:
         found = find_policy_link(candidate.links, url)
-        if found:
+        if found and registrable_domain(url_host(found)) == own:
             return found, None
+        external = external or found
+    if external:
+        return external, None
     legal = find_legal_link(page.links, base)
     return (legal[0], legal[1]) if legal else None
 
@@ -1121,11 +1218,22 @@ async def fetch_policy(
     client: httpx.AsyncClient, url: str, prefetched: FetchedPage | None = None
 ) -> PolicyInfo:
     info = PolicyInfo(url=url)
-    if urlsplit(url).path.lower().endswith(".pdf"):
-        info.fetched = info.is_pdf = True
+    parts = split_url(url)
+    if parts is None or parts.scheme not in ("http", "https") or not parts.hostname:
+        info.error = "некорректный адрес ссылки"
         return info
+    is_pdf = False
+    if (
+        prefetched is not None
+        and prefetched.status is not None
+        and 200 <= prefetched.status < 300
+        and parts.path.casefold().endswith(".pdf")
+    ):
+        # A browser can return its own HTML viewer rather than the bytes of a PDF.
+        prefetched = None
     if prefetched is not None:
-        status, html, content_type = prefetched.status, prefetched.html, "text/html"
+        status, html = prefetched.status, prefetched.html
+        info.document_url = prefetched.url
     else:
         try:
             resp = await get_once_more(client, url)
@@ -1136,24 +1244,37 @@ async def fetch_policy(
             info.error = describe(exc)
             return info
         if resp.status_code in (404, 410):
-            # sravni.ru's policy answered 404 in one of two runs and 200 in the other: a
-            # 404 is a finding, so it is asked twice before it counts.
+            # One stale edge may answer 404 before the page becomes available.
             with contextlib.suppress(httpx.HTTPError):
                 resp = await client.get(url)
-        status, html = resp.status_code, resp.text[:3_000_000]
-        content_type = resp.headers.get("content-type", "")
-        if status in (404, 410):
-            # The link leads nowhere: no policy is published, whatever the link says.
-            info.error = f"такой страницы нет (код {status})"
-            return info
+        status = resp.status_code
+        info.document_url = str(resp.url)
+        if resp.extensions.get(BODY_LIMIT_REACHED) or PACKED_HEADER in resp.headers:
+            info.unreadable = "получен неполный или нераспакованный ответ"
+        content_type = resp.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        is_pdf = resp.content[:1024].lstrip().startswith(b"%PDF-")
+        if not is_pdf and content_type == "application/pdf":
+            html = ""
+        else:
+            html = "" if is_pdf else resp.text
+
+    if status in (404, 410):
+        info.error = f"такой страницы нет (код {status})"
+        return info
+    if status is None or not 200 <= status < 300:
+        info.error = f"ответ с кодом {status}" if status is not None else "нет статуса ответа"
+        return info
     info.fetched = True
-    if "pdf" in content_type:
+    if status == 206 or (not is_pdf and len(html) > MAX_HTML_CHARS):
+        info.unreadable = "получен неполный ответ или достигнут лимит размера"
+    if info.unreadable:
+        return info
+    if is_pdf:
         info.is_pdf = True
         return info
-    # A bot wall or an empty shell is not the policy: don't judge its "content".
     problem = detect_page_problem(status, html, rendered=prefetched is not None)
-    if problem:
-        info.unreadable = problem
+    if problem or not html.strip():
+        info.unreadable = problem or "ответ без читаемого документа"
     else:
         info.text = parse_page(html).text
         info.scripted = "<script" in html.lower()
@@ -1185,7 +1306,10 @@ async def run_compliance(
     # The sign-in page: foreign sign-in buttons, and sometimes the only policy link
     # (drom.ru links its policy from "При входе вы принимаете...").
     login = await _login_page(client, data, prefetched)
-    extras = [(urljoin(base, p), pg) for p, _, pg in data.extra]
+    extras = []
+    for p, _, pg in data.extra:
+        joined = join_url(base, p)
+        extras.append((joined if joined is not None else base, pg))
     if login:
         login_page = parse_page(login.html)
         extras.append((login.url, login_page))
@@ -1205,12 +1329,16 @@ async def run_compliance(
             doc.indirect_label = target[1][:60]
             data.policy = doc
     if base:
-        own = [h for path, h, _ in data.extra if is_requisites_path(path)]
-        extra_text = " ".join([data.policy.text, *own])
-        data.inns, _ = await discover_inns(client, base, html, extra_text)
+        # A foreign widget cannot provide details for the audited operator. Prefer
+        # independent requisites when the operator named by the policy disagrees.
+        if site_inn := _site_inn(data):
+            data.inns = [site_inn]
+        else:
+            extra_text = " ".join([*_requisites_text(data), _trusted_policy_text(data)])
+            data.inns, _ = await discover_inns(client, base, html, extra_text)
         if not data.inns:
             pages = " ".join([html, *(h for _, h, _ in data.extra)])
-            own_ads = own_ad_inns(pages, urlsplit(base).hostname or "")
+            own_ads = own_ad_inns(pages, url_host(base))
             if own_ads:
                 data.inns, data.inn_from_ad = [own_ads[0][0]], own_ads[0][1]
     if data.inns:
@@ -1244,7 +1372,7 @@ MAX_HUBS = 3
 
 def hub_links(pages: list[tuple[str, Page]], base: str) -> list[str]:
     """The site's own pages that list its legal documents, from link text alone."""
-    site = registrable_domain(urlsplit(base).hostname or "")
+    site = registrable_domain(url_host(base))
     found: list[str] = []
     for url, page in pages:
         for link in page.links:
@@ -1253,8 +1381,10 @@ def hub_links(pages: list[tuple[str, Page]], base: str) -> list[str]:
                 continue
             if not _HUB_TEXT.match(" ".join(link.text.split())):
                 continue
-            absolute = urljoin(url, href)
-            if registrable_domain(urlsplit(absolute).hostname or "") != site:
+            absolute = join_url(url, href)
+            if absolute is None:
+                continue
+            if registrable_domain(url_host(absolute)) != site:
                 continue
             if absolute not in found:
                 found.append(absolute)
@@ -1266,16 +1396,23 @@ async def _policy_via_hub(
 ) -> str | None:
     for url in hub_links(pages, base):
         doc = await _fetch_html(client, url)
-        if doc is None or detect_page_problem(doc.status, doc.html, rendered=False):
+        if (
+            doc is None
+            or not same_page_site(url, doc.url)
+            or detect_page_problem(doc.status, doc.html, rendered=False)
+        ):
             continue
         # The hub's table of contents links to its own sections (#politika...); the
         # document itself is the link inside that section (beget.com: a PDF).
-        here = urldefrag(doc.url)[0]
-        links = [
-            link
-            for link in parse_page(doc.html).links
-            if urldefrag(urljoin(doc.url, link.href.strip()))[0] != here
-        ]
+        here = defrag_url(doc.url)
+        if here is None:
+            continue
+        links = []
+        for link in parse_page(doc.html).links:
+            joined = join_url(doc.url, link.href.strip())
+            target = defrag_url(joined) if joined is not None else None
+            if target is not None and target != here:
+                links.append(link)
         found = find_policy_link(links, doc.url)
         if found:
             return found
@@ -1289,22 +1426,33 @@ async def _login_page(
     if not base or data.page_problem:
         return None
     url = find_login_page(data.page, base)
-    if not url or urlsplit(url).path in {p for p, _, _ in data.extra}:
+    if not url:
+        return None
+    parts = split_url(url)
+    if parts is None or parts.path in {p for p, _, _ in data.extra}:
         return None
     doc = prefetched.get(url) or await _fetch_html(client, url)
     if doc is None:
+        data.login_blocked = (_where(url, base), "не получена читаемая HTML-страница")
         return None
     # A redirect to another company's sign-in (Yandex ID, a corporate SSO): its buttons
     # and its policy link are not this site's.
-    host = (urlsplit(doc.url).hostname or "").lower()
-    if host and registrable_domain(host) != registrable_domain(urlsplit(base).hostname or ""):
+    host = url_host(doc.url)
+    if host and not same_page_site(url, doc.url):
         data.login_external = host
         return None
     # A sign-in page is short by nature and often has a captcha, so a bot wall is
     # told apart by having no field to type a login into (drom.ru redirects to /verify).
     wall = bot_wall(doc.status, doc.html)
     fields = {i.type for f in parse_page(doc.html).forms for i in f.inputs}
-    if (doc.status or 200) >= 400 or (wall and not fields & _LOGIN_FIELDS):
+    if (
+        doc.status is None
+        or not 200 <= doc.status < 300
+        or doc.status == 206
+        or not doc.html.strip()
+        or len(doc.html) > MAX_HTML_CHARS
+        or (wall and not fields & _LOGIN_FIELDS)
+    ):
         data.login_blocked = (_where(url, base), wall or f"ответ {doc.status}")
         return None
     return doc
@@ -1324,41 +1472,77 @@ def _foreign_login(
     base = data.final_url or ""
     evidence: list[LoginEvidence] = []
     pages: list[str] = []
+    external, interactive = unresolved_login(data.page, html, base)
+    shell: str | None = "главная" if interactive else None
+    login_target = find_login_page(data.page, base)
     if not data.page_problem:
         evidence += find_evidence(html, data.page, base, "главная", loaded_urls)
         pages.append("главная")
     for path, extra_html, extra in data.extra:
         where = short_path(unquote(path))
         evidence += find_evidence(
-            extra_html, extra, urljoin(base, path), where, extra_loaded.get(path, [])
+            extra_html, extra, join_url(base, path) or base, where, extra_loaded.get(path, [])
         )
+        extra_url = join_url(base, path) or base
+        ext, modal = unresolved_login(extra, extra_html, extra_url)
+        external = external or ext
+        if modal or (
+            login_target == extra_url
+            and _login_shell(extra, extra_html, extra_loaded.get(path, []))
+        ):
+            shell = where
         if where not in pages:
             pages.append(where)
-    shell: str | None = None
     if doc and data.login:
         where, login_page = data.login
         evidence += find_evidence(doc.html, login_page, doc.url, where, doc.loaded_urls)
         pages.insert(1 if pages[:1] == ["главная"] else 0, where)  # shown first
-        if not doc.loaded_urls and len(login_page.text) < 300:
+        ext, modal = unresolved_login(login_page, doc.html, doc.url)
+        external = external or ext
+        if modal or _login_shell(login_page, doc.html, doc.loaded_urls):
             shell = where
     return login_check(
-        evidence, pages, data.page_problem, shell, data.login_blocked, data.login_external
+        evidence,
+        pages,
+        data.page_problem,
+        shell,
+        data.login_blocked,
+        data.login_external or external,
+    )
+
+
+def _login_shell(page: Page, html: str, loaded: list[str]) -> bool:
+    # A real, short password form isn't a JS shell. A logged request by itself
+    # also doesn't prove the application produced any sign-in controls.
+    fields = {i.type for form in page.forms for i in form.inputs}
+    return bool(
+        "<script" in html.lower()
+        and not fields & _LOGIN_FIELDS
+        and (len(page.text) < 300 or not loaded)
     )
 
 
 def _where(url: str, base: str) -> str:
     """Path for people; the host too if it is another subdomain (my.drom.ru/sign)."""
-    parts = urlsplit(url)
+    parts = split_url(url)
+    if parts is None:
+        return short_path(unquote(url))
     path = parts.path or "/"
-    same = parts.hostname == urlsplit(base).hostname
+    base_parts = split_url(base)
+    same = parts.hostname == (base_parts.hostname if base_parts is not None else None)
     return short_path(path if same else f"{parts.hostname}{path}")
 
 
 async def _fetch_html(client: httpx.AsyncClient, url: str) -> FetchedPage | None:
     try:
         resp = await client.get(url)
-    except httpx.HTTPError:
+    except (httpx.HTTPError, httpx.InvalidURL):
         return None
-    if "html" not in resp.headers.get("content-type", "html"):
+    if (
+        "html" not in resp.headers.get("content-type", "html").lower()
+        or PACKED_HEADER in resp.headers
+        or resp.extensions.get(BODY_LIMIT_REACHED)
+        or len(resp.text) > MAX_HTML_CHARS
+    ):
         return None
-    return FetchedPage(str(resp.url), resp.status_code, resp.text[:MAX_HTML_CHARS])
+    return FetchedPage(str(resp.url), resp.status_code, resp.text)

@@ -5,6 +5,7 @@ not clear whether the tool or the site was broken. A site living only on www. wa
 reported as not opening at all."""
 
 import asyncio
+import errno
 import ssl
 
 import httpx
@@ -97,7 +98,7 @@ def test_a_proxy_in_the_environment_is_named(monkeypatch):
 
 
 def test_no_internet_is_this_computer_not_the_site():
-    net.note_unreachable(OSError(101, "Network is unreachable"))
+    net.note_unreachable(OSError(errno.ENETUNREACH, "Network is unreachable"))
     assert "нет выхода в интернет с этого компьютера" in home_reason(
         httpx.ConnectError("Network is unreachable")
     )

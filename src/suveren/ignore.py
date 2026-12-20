@@ -25,11 +25,13 @@ from pathlib import Path
 from typing import Any
 
 from suveren.checks import Check, Status
-from suveren.errors import SuverenError
+from suveren.errors import InvalidTargetError, SuverenError
+from suveren.utils import normalize_domain
 
 DEFAULT_FILE = ".suveren-ignore"
 _ID = re.compile(r"[A-Z][A-Z0-9]{1,15}-[A-Z0-9]{1,15}-[0-9]{3}")
 _AUTHOR = re.compile(r"\S{1,64}")
+_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 
 class IgnoreFileError(SuverenError):
@@ -48,6 +50,10 @@ class IgnoreEntry:
     def covers(self, host: str) -> bool:
         if self.site == "*":
             return True
+        try:
+            host = normalize_domain(host)
+        except InvalidTargetError:
+            return False
         return host == self.site or host.endswith("." + self.site)
 
     def to_dict(self) -> dict[str, Any]:
@@ -75,9 +81,16 @@ def parse(text: str, name: str = DEFAULT_FILE) -> list[IgnoreEntry]:
             if check_id not in BY_ID:
                 raise IgnoreFileError(f"{where}: проверки {check_id} нет, см. suveren checks")
         site = site.lower().rstrip(".")
-        if site != "*" and ("." not in site or "/" in site):
-            raise IgnoreFileError(f"{where}: сайт пишется доменом (example.ru) или *: «{site}»")
+        if site != "*":
+            try:
+                if any(c in site for c in "/:@?#"):
+                    raise InvalidTargetError("нужен домен")
+                site = normalize_domain(site)
+            except InvalidTargetError as exc:
+                raise IgnoreFileError(f"{where}: сайт пишется доменом (example.ru) или *") from exc
         try:
+            if not _DATE.fullmatch(until):
+                raise ValueError
             day = date.fromisoformat(until)
         except ValueError:
             raise IgnoreFileError(
@@ -108,6 +121,9 @@ def apply(checks: list[Check], entries: list[IgnoreEntry], host: str, today: dat
     """Mark the accepted problems; return notes for the report: exceptions that expired
     and exceptions no longer needed. "Not checked" is never accepted: it hides nothing."""
     notes: list[str] = []
+    for check in checks:
+        # A previous application or a plugin must not carry a local acceptance forward.
+        check.accepted = None
     for entry in entries:
         if not entry.covers(host):
             continue

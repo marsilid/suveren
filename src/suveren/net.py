@@ -38,6 +38,8 @@ from suveren import proxy, trace
 MAX_BODY = 10 * 1024 * 1024
 # Request extension that raises the limit for one request (cached datasets).
 MAX_BODY_KEY = "suveren_max_body"
+# Response extension: the transport stopped reading at its budget, not at a known EOF.
+BODY_LIMIT_REACHED = "suveren_body_limit_reached"
 
 # Only what bound_body can unpack within its limit.
 ACCEPT_ENCODING = "gzip, deflate, br"
@@ -84,27 +86,47 @@ async def public_addresses(host: str, port: int, timeout: float | None = None) -
 # later downloads of public data do not wait for their timeouts one after another
 # (redfox0, 2.2.2: WHOIS failed at once, then the DB-IP download hung for a minute).
 _UNREACHABLE = {errno.ENETUNREACH, 10051}  # 10051: WSAENETUNREACH on Windows
-_OFFLINE: list[str] = []
+OFFLINE_TTL = 60.0
+_OFFLINE: list[tuple[str, float]] = []
 
 
-def note_unreachable(exc: BaseException) -> None:
-    """Remember a "network is unreachable" error found anywhere in ``exc``'s chain."""
+def _unreachable_reason(exc: BaseException) -> str | None:
     seen: set[int] = set()
     cur: BaseException | None = exc
     while cur is not None and id(cur) not in seen:
         seen.add(id(cur))
-        if (
-            isinstance(cur, OSError) and cur.errno in _UNREACHABLE
-        ) or "network is unreachable" in str(cur).lower():
-            if not _OFFLINE:
-                _OFFLINE.append(str(cur) or "Network is unreachable")
-            return
+        if (isinstance(cur, OSError) and cur.errno in _UNREACHABLE) or (
+            isinstance(cur, (httpx.ConnectError, httpcore.ConnectError))
+            and "network is unreachable" in str(cur).lower()
+        ):
+            return str(cur) or "Network is unreachable"
         cur = cur.__cause__ or cur.__context__
+    return None
+
+
+def note_unreachable(exc: BaseException) -> None:
+    """Temporarily remember a route error; later work must not stay offline forever."""
+    reason = _unreachable_reason(exc)
+    if reason is not None and offline() is None:
+        _OFFLINE.append((reason, time.monotonic() + OFFLINE_TTL))
+
+
+def reset_offline() -> None:
+    """Forget that the network was down: the next scan or round asks again.
+
+    ``_OFFLINE`` is kept for one process and would otherwise turn every later site of
+    a long ``watch --every`` into "сеть недоступна" after one unreachable moment."""
+    _OFFLINE.clear()
 
 
 def offline() -> str | None:
-    """Why the network is known to be down in this run, or None."""
-    return _OFFLINE[0] if _OFFLINE else None
+    """A recent route failure, expired without making any network request."""
+    if _OFFLINE:
+        reason, expires = _OFFLINE[0]
+        if time.monotonic() < expires:
+            return reason
+        reset_offline()
+    return None
 
 
 async def open_public(
@@ -119,17 +141,27 @@ async def open_public(
         raise TimeoutError(str(exc)) from exc
     except httpcore.ConnectError as exc:
         raise ConnectionRefusedError(str(exc)) from exc
-    last: Exception | None = None
+    last: OSError | None = None
+    other: OSError | None = None
     upstream = proxy.current()
     for ip in addrs:
         try:
             if upstream is not None:
-                return await proxy.open_tunnel(upstream, ip, port, timeout, **kwargs)
-            return await asyncio.wait_for(asyncio.open_connection(ip, port, **kwargs), timeout)
+                connected = await proxy.open_tunnel(upstream, ip, port, timeout, **kwargs)
+            else:
+                connected = await asyncio.wait_for(
+                    asyncio.open_connection(ip, port, **kwargs), timeout
+                )
         except OSError as exc:
-            note_unreachable(exc)
             last = exc
-    raise last or ConnectionRefusedError(f"{host}: нет адресов")
+            if _unreachable_reason(exc) is None:
+                other = exc
+        else:
+            reset_offline()
+            return connected
+    if last is not None and other is None:
+        note_unreachable(last)
+    raise other or last or ConnectionRefusedError(f"{host}: нет адресов")
 
 
 class _PublicOnlyBackend(httpcore.AsyncNetworkBackend):
@@ -146,22 +178,31 @@ class _PublicOnlyBackend(httpcore.AsyncNetworkBackend):
         local_address: str | None = None,
         socket_options: Iterable[Any] | None = None,
     ) -> httpcore.AsyncNetworkStream:
-        last: Exception | None = None
+        last: httpcore.ConnectError | httpcore.ConnectTimeout | None = None
+        other: httpcore.ConnectError | httpcore.ConnectTimeout | None = None
         upstream = proxy.current()
         for ip in await public_addresses(host, port, timeout):
             try:
                 # TLS still checks the certificate against the name: httpcore
                 # passes the request's host as server_hostname, not this address.
                 if upstream is not None:
-                    return await proxy.httpcore_tunnel(
+                    connected = await proxy.httpcore_tunnel(
                         self._inner, upstream, ip, port, timeout, local_address, socket_options
                     )
-                return await self._inner.connect_tcp(
-                    ip, port, timeout, local_address, socket_options
-                )
+                else:
+                    connected = await self._inner.connect_tcp(
+                        ip, port, timeout, local_address, socket_options
+                    )
             except (httpcore.ConnectError, httpcore.ConnectTimeout) as exc:
                 last = exc
-        raise last or httpcore.ConnectError(f"{host}: нет адресов")
+                if _unreachable_reason(exc) is None:
+                    other = exc
+            else:
+                reset_offline()
+                return connected
+        if last is not None and other is None:
+            note_unreachable(last)
+        raise other or last or httpcore.ConnectError(f"{host}: нет адресов")
 
     async def connect_unix_socket(
         self,
@@ -285,11 +326,16 @@ class _Unbrotli:
 
 class _BoundedStream(httpx.AsyncByteStream):
     def __init__(
-        self, inner: httpx.AsyncByteStream, inflate: _Inflate | _Unbrotli | None, limit: int
+        self,
+        inner: httpx.AsyncByteStream,
+        inflate: _Inflate | _Unbrotli | None,
+        limit: int,
+        extensions: dict[str, Any] | None = None,
     ):
         self._inner = inner
         self._inflate = inflate
         self._limit = limit
+        self._extensions = extensions
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
         left_raw = left = self._limit
@@ -298,9 +344,14 @@ class _BoundedStream(httpx.AsyncByteStream):
             left_raw -= len(chunk)
             data = self._inflate(chunk, left) if self._inflate else chunk
             left -= len(data)
+            limit_reached = (
+                left_raw <= 0 or left <= 0 or (self._inflate is not None and self._inflate.has_more)
+            )
+            if limit_reached and self._extensions is not None:
+                self._extensions[BODY_LIMIT_REACHED] = True
             if data:
                 yield data
-            if left_raw <= 0 or left <= 0 or (self._inflate and self._inflate.has_more):
+            if limit_reached:
                 break
 
     async def aclose(self) -> None:
@@ -336,7 +387,7 @@ async def bound_body(response: httpx.Response) -> None:
             response.headers[PACKED_HEADER] = ", ".join(encodings)
             response.stream = _BoundedStream(response.stream, None, 0)
             return
-        response.stream = _BoundedStream(response.stream, inflate, limit)
+        response.stream = _BoundedStream(response.stream, inflate, limit, response.extensions)
 
 
 # Set on a response whose body came packed in an encoding we cannot unpack; the body is

@@ -342,7 +342,7 @@ CASES: list[Case] = [
             "SUV-PD-002": "ok",
             "SUV-PD-003": "ok",
             "SUV-PD-006": "ok",
-            "SUV-PD-007": "ok",
+            "SUV-PD-007": "unknown",
             "SUV-PD-008": "ok",
             "SUV-PD-011": "ok",
             "SUV-MAIL-001": "ok",
@@ -845,7 +845,7 @@ CASES: list[Case] = [
     Case(
         "lab-no-policy",
         "нет политики обработки персональных данных и ссылок на неё",
-        {"SUV-PD-001": "warn"},  # FAIL only in --browser mode: the footer may be scripted
+        {"SUV-PD-001": "warn"},  # no publication claim from a bounded crawl
         html=page(FORM_PRECHECKED, footer=False),
         files={},
     ),
@@ -908,8 +908,8 @@ CASES: list[Case] = [
     ),
     Case(
         "lab-ga-banner",
-        "Google Analytics с баннером cookies: баннер есть, передача за рубеж остаётся",
-        {"SUV-PD-005": "ok", "SUV-PD-006": "warn"},
+        "В HTML есть текст баннера и Google Analytics; видимость баннера не установлена",
+        {"SUV-PD-005": "unknown", "SUV-PD-006": "warn"},
         html=page(FORM_OK + GA + COOKIE_BANNER),
         files=site_files(),
     ),
@@ -1060,25 +1060,25 @@ CASES: list[Case] = [
     ),
     Case(
         "lab-hosting-abroad",
-        "сайт с формой заявки на сервере в Германии (Hetzner)",
-        {"SUV-PD-007": "fail"},
+        "сайт с формой: IP геолоцируется в Германии, место базы неизвестно",
+        {"SUV-PD-007": "warn"},
         html=page(FORM_OK),
         hosting=("Hetzner Online GmbH", "DE"),
+        located="DE",
         files=site_files(),
     ),
     Case(
         "lab-hosting-abroad-ipv6",
-        "IPv4-адрес сайта в России, а IPv6 — в Германии: посетители с IPv6 и их заявки попадают "
-        "на зарубежный сервер",
-        {"SUV-PD-007": "fail"},
+        "IPv6 принадлежит иностранной сети, но физическое место неизвестно",
+        {"SUV-PD-007": "unknown"},
         html=page(FORM_OK),
         files=site_files(),
         hosting6=("2001:db8::10", "Hetzner Online GmbH", "DE"),
     ),
     Case(
         "lab-hosting-abroad-crm-form",
-        "сайт в Германии, но заявки уходят в российскую CRM: база, вероятно, там",
-        {"SUV-PD-007": "warn"},
+        "иностранная сеть и форма с внешней CRM: место базы неизвестно",
+        {"SUV-PD-007": "unknown"},
         html=page(FORM_OK.replace('action="/lead"', 'action="https://crm.bitrix24.ru/lead"')),
         hosting=("Hetzner Online GmbH", "DE"),
         files=site_files(),
@@ -1124,7 +1124,7 @@ CASES: list[Case] = [
     Case(
         "lab-hosting-foreign-network-in-russia",
         "сеть иностранной компании, но сервер стоит в России",
-        {"SUV-PD-007": "ok"},
+        {"SUV-PD-007": "unknown"},
         html=page(FORM_OK),
         hosting=("Example Hosting B.V.", "NL"),
         located="RU",
@@ -1493,8 +1493,8 @@ CASES: list[Case] = [
     ),
     Case(
         "lab-no-mail",
-        "домен без почты (null MX) и без SPF: письма от его имени не запрещены",
-        {"SUV-MAIL-002": "fail"},
+        "null MX и отсутствие SPF не подтверждают отсутствие отправителей",
+        {"SUV-MAIL-002": "warn"},
         html=page(FORM_OK),
         files=site_files(),
         dns={("lab-no-mail.ru", "MX"): ["0 ."], ("lab-no-mail.ru", "TXT"): []},
@@ -2125,8 +2125,8 @@ CASES: list[Case] = [
     ),
     Case(
         "lab-own-www-env",
-        "свой сайт: адрес без www переадресует на www, а там открыт .env",
-        {"SUV-OWN-001": "fail"},
+        "свой сайт: www после редиректа не входит в подтверждённую область",
+        {"SUV-OWN-001": "unknown"},
         html=page(FORM_OK),
         files=site_files(
             {"https://www.lab-own-www-env.ru/.env": "APP_ENV=production\nDB_PASSWORD=s3cret\n"}
@@ -2136,8 +2136,8 @@ CASES: list[Case] = [
     ),
     Case(
         "lab-own-www-clean",
-        "свой сайт: адрес без www переадресует на www, служебных файлов нет и там",
-        {"SUV-OWN-001": "ok"},
+        "свой сайт: www с неизвестным результатом не даёт положительную проверку",
+        {"SUV-OWN-001": "unknown"},
         html=page(FORM_OK),
         files=site_files(),
         own_site=True,
@@ -2226,7 +2226,7 @@ CASES: list[Case] = [
     Case(
         "lab-recs-rules",
         "персональные рекомендации и ссылка на правила их применения в подвале",
-        {"SUV-LAW-002": "ok"},
+        {"SUV-LAW-002": "unknown"},
         html=page(
             FORM_OK
             + "<section><h2>Вам может понравиться</h2></section>"
@@ -2323,8 +2323,8 @@ CASES: list[Case] = [
     ),
     Case(
         "lab-banner-in-script",
-        "Метрика; текст баннера о cookies лежит в скрипте, который его показывает",
-        {"SUV-PD-005": "ok"},
+        "Метрика; текст баннера о cookies есть в скрипте, его показ не наблюдался",
+        {"SUV-PD-005": "unknown"},
         html=page(
             FORM_OK + '<script src="https://mc.yandex.ru/metrika/tag.js"></script>'
             "<script>showBar('Мы используем файлы cookie. Оставаясь на сайте, вы "
@@ -2357,7 +2357,7 @@ CASES: list[Case] = [
     Case(
         "lab-policy-shell",
         "страница политики отдаёт оболочку сайта, текст рисует скрипт: сверять с сайтом нечего",
-        {"SUV-PD-001": "ok", "SUV-PD-002": "unknown", "SUV-PD-011": "unknown"},
+        {"SUV-PD-001": "unknown", "SUV-PD-002": "unknown", "SUV-PD-011": "unknown"},
         html=page(FORM_OK + '<script src="https://mc.yandex.ru/metrika/tag.js"></script>'),
         files=site_files({"/privacy": page('<div id="app"></div><script src="/app.js"></script>')}),
     ),
@@ -2470,7 +2470,9 @@ def _transport(case: Case) -> httpx.MockTransport:
         body = bodies.get(url)
         if body is None:
             return httpx.Response(404, text="нет такой страницы")
-        kind = "text/plain" if url.endswith(".txt") else "text/html; charset=utf-8"
+        kind = {".js": "text/javascript", ".mjs": "text/javascript", ".txt": "text/plain"}.get(
+            Path(request.url.path).suffix.lower(), "text/html; charset=utf-8"
+        )
         return httpx.Response(200, headers={"content-type": kind}, text=body)
 
     return httpx.MockTransport(handler)

@@ -11,11 +11,10 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from urllib.parse import urljoin, urlsplit
 
 from suveren.checks import Check, Evidence, Status
 from suveren.page import document_base
-from suveren.utils import registrable_domain
+from suveren.utils import join_url, registrable_domain, split_url
 
 TITLE = "Версия CMS"
 GROUP_WEB = "Безопасность сайта"
@@ -68,8 +67,11 @@ def _own_links(html: str, base: str, domain: str) -> list[str]:
     out = []
     for m in _LINK.finditer(html):
         raw = next(g for g in m.groups() if g is not None).replace("&amp;", "&")
-        url = urljoin(base, raw.strip())
-        host = urlsplit(url).hostname or ""
+        url = join_url(base, raw.strip())
+        if url is None:
+            continue
+        parts = split_url(url)
+        host = (parts.hostname or "") if parts is not None else ""
         if host and registrable_domain(host) == domain:
             out.append(url)
     return out
@@ -108,7 +110,9 @@ def detect_cms(pages: list[tuple[str, str]], base: str, domain: str) -> list[Cms
                     Evidence("html", f"Тег generator (страница {where})", content),
                 )
         for url in _own_links(html, base, domain):
-            parts = urlsplit(url)
+            parts = split_url(url)
+            if parts is None:
+                continue
             path = parts.path
             if m := _WP_FILE.search(f"{path}?{parts.query}"):
                 add(

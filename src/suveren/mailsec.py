@@ -341,9 +341,9 @@ def spf_example(m: MailFacts) -> str:
             if include == "zoho.com" and host.endswith(".eu"):
                 include = "zoho.eu"
             return (
-                f'"v=spf1 include:{include} ~all": почта домена у {service.name}. Если письма '
-                "отправляют и другие сервисы (рассылки, CRM, сайт), добавьте их include: в ту "
-                "же запись"
+                f'"v=spf1 include:{include} ~all" — только если {service.name} действительно '
+                "отправляет письма от имени домена и подтверждает это значение. Включите "
+                "в ту же запись остальные подтверждённые сервисы (рассылки, CRM, сайт)"
             )
     return (
         '"v=spf1 mx ~all", если письма отправляют те же серверы, что принимают почту, и '
@@ -352,23 +352,35 @@ def spf_example(m: MailFacts) -> str:
     )
 
 
+_SENDER_INVENTORY = (
+    "Сначала проверьте исходящую почту: кто отправляет от имени домена "
+    "(сайт, CRM, рассылки и почтовые сервисы). "
+)
+
+
 def _dmarc_hint(domain: str) -> str:
     return (
-        f'Добавьте в DNS TXT-запись _dmarc.{domain} со значением "v=DMARC1; p=none; '
-        f'rua=mailto:dmarc@{domain}". Через 2–4 недели, когда по отчётам станет видно, что '
-        "вся настоящая почта проходит проверку, смените p=none на p=quarantine, а затем на "
-        "p=reject."
+        _SENDER_INVENTORY
+        + f'Добавьте в DNS TXT-запись _dmarc.{domain} со значением "v=DMARC1; p=none". '
+        "В параметре rua укажите адрес, который действительно может получать отчёты. "
+        "Когда отчёты подтвердят, что вся настоящая почта проходит проверку, смените политику "
+        "на p=quarantine, затем на p=reject."
     )
 
 
-def sends_mail(m: MailFacts) -> bool:
-    """The domain takes mail, or its SPF names servers that send for it. A domain without
-    MX may still send (orders from a shop, a mailing service): "v=spf1 -all", the advice
-    for a domain with no mail at all, would stop those letters."""
+def _before_enforcing(action: str) -> str:
+    return (
+        _SENDER_INVENTORY
+        + "Убедитесь по отчётам DMARC, что легитимная почта проходит проверку, и только затем "
+        + action
+    )
+
+
+def spf_names_senders(m: MailFacts) -> bool:
+    """Whether this SPF names possible senders; this does not prove actual mail flow."""
     spf = m.spf.spf
-    return m.receives_mail or (
-        spf is not None
-        and bool(spf.includes or spf.targets or spf.redirect or _SPF_SENDER.search(spf.record))
+    return spf is not None and bool(
+        spf.includes or spf.targets or spf.redirect or _SPF_SENDER.search(spf.record)
     )
 
 
@@ -393,7 +405,9 @@ def verdict(m: MailFacts) -> Check:
                 "Частично. Письма от самого домена почтовые сервисы отклонят (DMARC p=reject), "
                 "но для поддоменов стоит sp=none: письмо от имени, например, "
                 f"noreply@mail.{m.domain} дойдёт.",
-                "Уберите sp=none из DMARC-записи или замените на sp=reject.",
+                _before_enforcing(
+                    "меняйте sp=none: убедитесь, что учли отправителей на всех поддоменах."
+                ),
             )
         rented = cloud_overlap(m)
         if rented:
@@ -429,8 +443,7 @@ def verdict(m: MailFacts) -> Check:
             title,
             Status.WARN,
             f"Частично. Поддельные письма {how}: часть получателей их всё равно увидит.",
-            "Когда убедитесь по отчётам DMARC, что настоящая почта проходит проверку, "
-            "поставьте p=reject и уберите pct.",
+            _before_enforcing("переводите политику на p=reject без pct."),
         )
     if d is not None and m.dmarc_count == 1 and d.policy == "quarantine" and policy == "none":
         reason = "в DMARC стоит pct=0: политика quarantine не применяется ни к одному письму"
@@ -447,15 +460,13 @@ def verdict(m: MailFacts) -> Check:
         reason = f"в DMARC-записи {d.invalid or 'нет корректной политики p='}, и её не применяют"
     else:
         reason = "у домена нет DMARC-записи"
-    sends = sends_mail(m)
-    tail = (
-        ""
-        if m.receives_mail
-        else " Домен не принимает почту, но, судя по SPF, отправляет её, и мошенники могут "
-        "писать от его имени."
-        if sends
-        else " Домен не принимает почту, но мошенники всё равно могут писать от его имени."
-    )
+    tail = ""
+    if not m.receives_mail:
+        tail = (
+            " Явный принимающий MX не найден. SPF указывает возможных отправителей."
+            if spf_names_senders(m)
+            else " MX не найден. Используется ли домен для отправки, по этим записям не видно."
+        )
     if m.spf.effective_all in ("-", "~"):
         tail += (
             " SPF у домена есть, но он проверяет только технический адрес возврата, а не "
@@ -468,10 +479,7 @@ def verdict(m: MailFacts) -> Check:
         f"Да: {reason}, поэтому письмо с адресом отправителя director@{m.domain}, скорее "
         "всего, дойдёт до получателя, и подмену он не заметит. Так рассылают фишинг и "
         f"поддельные счета от имени компании.{tail}",
-        _dmarc_hint(m.domain)
-        if sends
-        else f'Запретите отправку от имени домена: TXT {m.domain} "v=spf1 -all" и TXT '
-        f'_dmarc.{m.domain} "v=DMARC1; p=reject".',
+        _dmarc_hint(m.domain),
     )
 
 
@@ -482,15 +490,12 @@ def spf_check(m: MailFacts) -> Check:
         return Check(
             GROUP_MAIL,
             title,
-            Status.WARN if m.receives_mail else Status.FAIL,
-            "SPF-записи нет: почтовые сервисы не знают, с каких серверов домен отправляет "
-            "письма, и чаще отправляют настоящую почту в спам."
-            if m.receives_mail
-            else "SPF-записи нет: домен почту не отправляет, но и не запрещает этого, поэтому "
-            "письмо от его имени может отправить любой сервер.",
-            f"Опубликуйте TXT-запись для {m.domain}, например {spf_example(m)}."
-            if m.receives_mail
-            else f'Опубликуйте для {m.domain} TXT-запись "v=spf1 -all": домен не отправляет почту.',
+            Status.WARN,
+            "SPF-записи нет: домен не публикует перечень разрешённых отправителей. "
+            "По отсутствию MX или SPF нельзя определить, отправляет ли домен письма.",
+            "Проверьте фактических отправителей (почтовый сервис, сайт, CRM, рассылки) и "
+            "составьте одну SPF-запись по рекомендациям используемых провайдеров."
+            + (f" Возможный пример для проверки: {spf_example(m)}." if m.receives_mail else ""),
         )
     if r.count > 1:
         return Check(
@@ -833,12 +838,7 @@ def _dmarc_policy_check(m: MailFacts) -> Check:
             Status.FAIL,
             "DMARC-записи нет: почтовые сервисы не знают, что делать с письмами, которые "
             "выдают себя за ваш домен, и пропускают их.",
-            # A domain without mail has no real letters to watch first: reject at once,
-            # as the verdict says (a gradual p=none start is for domains that send mail).
-            _dmarc_hint(m.domain)
-            if sends_mail(m)
-            else f'Добавьте TXT-запись _dmarc.{m.domain} со значением "v=DMARC1; p=reject": '
-            "домен почту не отправляет, поэтому сразу запретите письма от его имени.",
+            _dmarc_hint(m.domain),
         )
     reports = (
         # "mailto:a@b.ru!10m": the tail is a size limit, not part of the address.
@@ -857,7 +857,7 @@ def _dmarc_policy_check(m: MailFacts) -> Check:
             f"сервисы такую запись не применяют (RFC 7489, раздел 6.6.3). Запись: {d.record}.",
             "Укажите sp=none, sp=quarantine или sp=reject или уберите sp."
             if "sp=" in what
-            else "Укажите p=none, p=quarantine или p=reject.",
+            else "Начните с p=none и проверьте исходящих отправителей по отчётам DMARC.",
         )
     if d.policy == "none":
         implied = (
@@ -871,7 +871,7 @@ def _dmarc_policy_check(m: MailFacts) -> Check:
             title,
             Status.WARN,
             f"{implied}Режим наблюдения (p=none): поддельные письма доходят." + reports,
-            "Изучите отчёты DMARC и переведите политику на p=quarantine, затем на p=reject.",
+            _before_enforcing("переводите политику на p=quarantine, затем на p=reject."),
         )
     status = Status.OK if d.policy == "reject" and d.pct == 100 else Status.WARN
     pct = f", но только для {d.pct}% писем" if d.pct < 100 else ""
@@ -880,7 +880,9 @@ def _dmarc_policy_check(m: MailFacts) -> Check:
         title,
         status,
         f"Политика p={d.policy}{pct}." + reports,
-        "" if status is Status.OK else "Переведите политику на p=reject без pct.",
+        ""
+        if status is Status.OK
+        else _before_enforcing("переводите политику на p=reject без pct."),
     )
 
 

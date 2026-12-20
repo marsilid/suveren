@@ -25,22 +25,24 @@ def test_flow_groups_by_country_foreign_first():
     check = flow_check(rows)
     assert check.id == "SUV-PD-010" and check.status is Status.WARN
     assert "США — Google Analytics, Meta Pixel" in check.details
-    assert "1 страна: США" in check.recommendation and check.law == "152-ФЗ, ст. 12"
-    # Leaseweb is only the network of an unknown host: its owner may be Russian.
-    assert "Ещё в стране «Нидерланды»" in check.recommendation
+    assert check.law == "152-ФЗ, ст. 12"
+    assert "не доказывают передачу" in check.recommendation
+    assert rows[1]["observations"] == [
+        {"name": "Leaseweb", "kind": "network", "requested": False},
+    ]
 
 
 def test_a_name_ending_in_a_dot_gets_no_second_one():
     # 1000-site run, 2026-11-21: "Россия — Miran Ltd.. Страна — юрисдикция…".
     rows = flow(hosts(HostInfo("x.miran.ru", "Miran Ltd.", "RU")))
     details = flow_check(rows).details
-    assert "Miran Ltd. Страна" in details and "Ltd.." not in details
+    assert "Miran Ltd. Сводка" in details and "Ltd.." not in details
 
 
 def test_flow_inside_russia_only_or_nothing_is_ok():
     russian = flow(hosts(HostInfo("mc.yandex.ru", "Яндекс Метрика", "RU")))
     assert flow_check(russian).status is Status.OK
-    assert "1 стороннему сервису:" in flow_check(russian).details
+    assert "Россия — Яндекс Метрика" in flow_check(russian).details
     assert flow_check([]).status is Status.OK
 
 
@@ -93,7 +95,11 @@ def test_report_says_cross_border_once():
     # The row points to the table; the advice is PD-006's alone.
     assert "в таблице ниже" in html
     assert html.count("уведомите Роскомнадзор о трансграничной") == 0
-    assert html.count("Уведомите Роскомнадзор.") == 2  # the to-do list and PD-006 itself
+    # Keep the original site-specific recommendation with its check. The shared
+    # owner task asks for verification, rather than duplicating that recommendation.
+    assert html.count("Уведомите Роскомнадзор.") == 1
+    assert 'href="#SUV-PD-006"' in html and 'href="#SUV-PD-010"' in html
+    assert "Уточнить, какие данные получают сторонние сервисы" in html
 
 
 def test_unknown_host_on_a_foreign_network_is_not_called_a_transfer():
@@ -104,6 +110,8 @@ def test_unknown_host_on_a_foreign_network_is_not_called_a_transfer():
     )
     check = flow_check(rows)
     assert check.status is Status.WARN
-    assert "не известны" in check.recommendation and "ст. 18 ч. 5" in check.recommendation
+    assert rows[0]["observations"][0]["kind"] == "network"
+    assert "не доказывают передачу" in check.recommendation
     rows = flow({"g": HostInfo("www.googletagmanager.com", "Google Analytics", "US")})
-    assert "иностранным компаниям" in flow_check(rows).recommendation
+    assert rows[0]["observations"][0]["kind"] == "catalog"
+    assert "не проверялись" in flow_check(rows).details

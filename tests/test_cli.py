@@ -1,7 +1,10 @@
 import json
+import tomllib
+from pathlib import Path
 
 from typer.testing import CliRunner
 
+from suveren import __version__
 from suveren.cli import app
 from suveren.errors import SuverenError
 
@@ -9,9 +12,13 @@ runner = CliRunner()
 
 
 def test_version():
+    project = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    with project.open("rb") as stream:
+        declared = tomllib.load(stream)["project"]["version"]
+    assert __version__ == declared
     result = runner.invoke(app, ["--version"])
     assert result.exit_code == 0
-    assert "Suveren" in result.output
+    assert result.output.strip() == f"Suveren {declared}"
 
 
 def test_services_lists_database():
@@ -48,7 +55,19 @@ def test_scan_runs_everything_by_default(monkeypatch):
 
 
 def _report(deps, grade, score):
-    return {"target": "example.ru", "grade": grade, "score": score, "dependencies": deps}
+    from suveren.models import Report
+
+    # Representative modern inputs: full schema including a comparable start page.
+    data = Report("example.ru", requested_path="/").to_dict()
+    data.update(grade=grade, score=score)
+    for dep in deps:
+        from suveren.models import Category, Dependency
+
+        item = Dependency(
+            Category.DNS, dep["service"], "US" if dep["foreign"] else "RU", ""
+        ).to_dict()
+        data["dependencies"].append(item)
+    return data
 
 
 def test_diff(tmp_path):

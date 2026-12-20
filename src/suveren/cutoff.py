@@ -2,8 +2,7 @@
 
 Two levels:
 
-* infrastructure, from what the scan found: foreign DNS, hosting, CDN or site builder
-  take the whole site down; foreign mail takes the mail;
+* infrastructure: observed provider dependencies indicate possible outages, not measured failover;
 * the page, measured in a real browser: the page is opened twice as usual and once
   with every request to a foreign service refused, as when a provider cuts Russia off
   or Russia blocks it. Only what is the same in both normal loads counts, so
@@ -21,13 +20,12 @@ import asyncio
 import re
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urlsplit
 
 from suveren.checks import Check, Evidence, Status
 from suveren.models import Category, Dependency
 from suveren.render import HANG_WAIT_MS
-from suveren.services import by_network, scan_page
-from suveren.utils import country_name, registrable_domain
+from suveren.services import by_network, request_services
+from suveren.utils import country_name, registrable_domain, split_url, url_host
 
 GROUP_CUT = "Отключение иностранных сервисов"
 INFRA_TITLE = "Отключение: сайт и почта целиком"
@@ -75,7 +73,9 @@ def third_party_hosts(urls: list[str], site: str, also: tuple[str, ...] = ()) ->
     own = {registrable_domain(site), *(registrable_domain(a) for a in also)}
     hosts: list[str] = []
     for url in urls:
-        parts = urlsplit(url)
+        parts = split_url(url)
+        if parts is None:
+            continue
         host = (parts.hostname or "").lower()
         if parts.scheme not in ("http", "https") or not host or host in hosts:
             continue
@@ -86,25 +86,27 @@ def third_party_hosts(urls: list[str], site: str, also: tuple[str, ...] = ()) ->
 
 def known_service(url: str) -> HostInfo | None:
     """The host's owner from the service database, if a page pattern matches the URL."""
-    found = scan_page(url)
+    found = request_services(url)
     if not found:
         return None
     service = found[0][0]
-    return HostInfo((urlsplit(url).hostname or "").lower(), service.name, service.country)
+    return HostInfo(url_host(url), service.name, service.country)
 
 
 async def classify(
     urls: list[str], site: str, collector: Any, also: tuple[str, ...] = ()
 ) -> dict[str, HostInfo]:
     """host -> owner and country, for every third-party host the page loaded."""
-    first_url: dict[str, str] = {}
-    for url in urls:
-        host = (urlsplit(url).hostname or "").lower()
-        first_url.setdefault(host, url)
+    candidates = third_party_hosts(urls, site, also)
+    by_host: dict[str, list[str]] = {h: [] for h in candidates}
+    for url in dict.fromkeys(urls):
+        host = url_host(url)
+        if host in by_host:
+            by_host[host].append(url)
     result: dict[str, HostInfo] = {}
     unknown: list[str] = []
-    for host in third_party_hosts(urls, site, also):
-        info = known_service(first_url[host]) or known_service(f"https://{host}/")
+    for host in candidates:
+        info = next((s for u in by_host[host] if (s := known_service(u))), None)
         if info:
             result[host] = HostInfo(host, info.service, info.country)
         else:
@@ -133,59 +135,48 @@ async def classify(
 
 
 def infra_check(deps: list[Dependency]) -> Check:
-    whole = [d for d in deps if d.foreign and d.category in WHOLE_SITE]
-    mail = [d for d in deps if d.foreign and d.category is Category.MAIL]
-    parts = []
-    if whole:
-        by_category: dict[str, list[str]] = {}
-        for d in whole:
-            by_category.setdefault(d.category.title, [])
-            if d.service not in by_category[d.category.title]:
-                by_category[d.category.title].append(d.service)
-        names = "; ".join(f"{c} ({', '.join(s)})" for c, s in by_category.items())
-        parts.append(f"Сайт перестанет открываться целиком: {names}.")
-    if mail:
-        names = ", ".join(dict.fromkeys(d.service for d in mail))
-        parts.append(f"Перестанет работать почта домена ({names}).")
-    # "Russian" is said only about what is known: a provider whose country was not
-    # determined (the network lookup failed) may be foreign, and with no DNS or hosting
-    # provider found at all there is nothing to judge by.
-    unknown = [d for d in deps if d.foreign is None and d.category in (*WHOLE_SITE, Category.MAIL)]
-    known = any(d.foreign is False and d.category in WHOLE_SITE for d in deps)
-    if not parts and (unknown or not known):
-        names = ", ".join(dict.fromkeys(f"{d.category.title}: {d.service}" for d in unknown))
-        return Check(
-            GROUP_CUT,
-            INFRA_TITLE,
-            Status.UNKNOWN,
-            "Не проверено: "
-            + (
-                f"не удалось определить страну провайдеров ({names})."
-                if unknown
-                else "не удалось определить, у кого DNS и хостинг сайта."
-            )
-            + " Иностранных провайдеров среди распознанных нет.",
-        )
-    if not parts:
-        return Check(
-            GROUP_CUT,
-            INFRA_TITLE,
-            Status.OK,
-            "DNS, хостинг и почта у российских провайдеров: отключение иностранных сервисов "
-            "не выключит сайт и почту целиком.",
-        )
+    layers = (*WHOLE_SITE, Category.MAIL)
+    by_category = {category: [d for d in deps if d.category is category] for category in layers}
+    foreign = [d for category in layers for d in by_category[category] if d.foreign]
+    unknown = [d for category in layers for d in by_category[category] if d.foreign is None]
+    gaps: list[str] = []
+    if not by_category[Category.DNS]:
+        gaps.append("DNS")
+    if not any(by_category[c] for c in (Category.HOSTING, Category.CDN, Category.BUILDER)):
+        gaps.append("размещение сайта")
+    if not by_category[Category.MAIL]:
+        gaps.append("почта")
+    notes = []
+    for category, rows in by_category.items():
+        names = list(dict.fromkeys(d.service for d in rows if d.foreign))
+        if not names:
+            continue
+        description = f"{category.title}: есть иностранные зависимости ({', '.join(names)})"
+        if any(d.foreign is False for d in rows):
+            description += "; также видны российские провайдеры"
+        notes.append(description + ".")
+    if unknown:
+        unknown_names = ", ".join(dict.fromkeys(d.service for d in unknown))
+        notes.append(f"Юрисдикция части провайдеров неизвестна: {unknown_names}.")
+    if gaps:
+        notes.append(f"Нет данных о слоях: {', '.join(gaps)}.")
+    if not foreign:
+        notes.insert(0, "Иностранных провайдеров среди распознанных не найдено.")
+    notes.append("Устойчивость и переключение на резерв не проверялись.")
     return Check(
         GROUP_CUT,
         INFRA_TITLE,
-        Status.FAIL if whole else Status.WARN,
-        " ".join(parts),
-        "Перенесите то, без чего сайт не откроется, к российским провайдерам: DNS, хостинг "
-        "и CDN в первую очередь. Варианты — в разделе «Иностранные зависимости».",
+        Status.WARN if foreign else Status.UNKNOWN if gaps or unknown else Status.OK,
+        " ".join(notes),
+        "Проверьте отказоустойчивость у владельца инфраструктуры и независимость "
+        "резервного провайдера, прежде чем планировать перенос."
+        if foreign
+        else "",
         evidence=[
             Evidence(
                 "dns", f"{d.category.title}: {d.service} ({country_name(d.country)})", d.evidence
             )
-            for d in [*whole, *mail][:10]
+            for d in foreign[:10]
         ],
     )
 
@@ -359,7 +350,7 @@ def render_blocking(html: str, foreign: set[str]) -> list[str]:
             continue
         url = m.group(1)
         url = "https:" + url if url.startswith("//") else url
-        host = (urlsplit(url).hostname or "").lower()
+        host = url_host(url)
         if host in foreign and host not in found:
             found.append(host)
     return found
@@ -393,7 +384,7 @@ def page_check(r: PageCutoff) -> Check:
         )
     names = ", ".join(dict.fromkeys(h.label() for h in r.blocked[:SHOWN]))
     more = f" и ещё {len(r.blocked) - SHOWN}" if len(r.blocked) > SHOWN else ""
-    lines = [f"Страницу открыли без иностранных сервисов ({names}{more})."]
+    lines = [f"Сравнили обычную загрузку страницы и загрузку с отключением: {names}{more}."]
     if r.new_errors:
         lines.append(
             f"Код сайта падает с ошибками JavaScript ({len(r.new_errors)}): "
@@ -401,11 +392,15 @@ def page_check(r: PageCutoff) -> Check:
         )
     if r.captcha_forms:
         lines.append(
-            f"Формы с капчей ({r.captcha_forms}) не отправятся: капча грузится с "
-            "иностранного сервиса."
+            f"Формы с капчей ({r.captcha_forms}) зависят от внешнего сервиса капчи. "
+            "Отправку форм не проверяли."
         )
     if r.gone_controls:
-        lines.append(f"Пропали кнопки и ссылки: {_list(r.gone_controls)}.")
+        # These are accessible labels, not element identities or a click test.
+        lines.append(
+            f"Не найдены прежние подписи кнопок или ссылок: {_list(r.gone_controls)}. "
+            "Элемент мог остаться с другим текстом; нажатия не проверялись."
+        )
     if r.gone_frames:
         frames = [f.label() if isinstance(f, HostInfo) else f for f in r.gone_frames]
         lines.append(f"Пропали встроенные блоки (карты, видео, виджеты): {', '.join(frames)}.")
@@ -448,9 +443,9 @@ def page_check(r: PageCutoff) -> Check:
     )
     if not r.visible and not r.new_errors:
         lines.append(
-            "Если они сразу отказывают, заметных изменений нет: страница работает и без них."
+            "При немедленном отказе заметных изменений при загрузке не найдено."
             if r.hang_hurts
-            else "Заметных изменений нет: страница работает и без них."
+            else "Заметных изменений нет. Нажатия кнопок и отправку форм не проверяли."
         )
         status = Status.FAIL if r.hang_blank else Status.WARN if r.hang_hurts else Status.OK
     else:
@@ -483,7 +478,13 @@ def _advice(r: PageCutoff) -> str:
     if r.gone_frames:
         steps.append("карты и видео — Яндекс Карты, 2ГИС, VK Видео или Rutube")
     if r.gone_controls and not steps:
-        steps.append("кнопки и блоки, которые пропали, — перенесите на свой сервер")
+        text = (
+            "Сравните подписи на двух снимках и проверьте действие элемента вручную. "
+            "Смена текста сама по себе не означает, что функция перестала работать."
+        )
+        if r.hang_hurts:
+            text += " Проверьте также загрузку страницы при недоступном внешнем ресурсе."
+        return text
     text = "Перенесите то, без чего страница ломается: " + "; ".join(steps) + "." if steps else ""
     if r.hang_hurts:
         text += " Скрипты и стили из <head> подключайте с async/defer или со своего сервера."
@@ -506,12 +507,12 @@ async def run_cutoff(
 
     async with BrowserSession(timeout=timeout) as session:
         base1 = await session.probe(url)
-        landed = (urlsplit(base1.final_url).hostname or "").lower()
+        landed = url_host(base1.final_url)
         hosts = await classify(base1.requests, site, collector, (landed,) if landed else ())
         foreign = {h for h, i in hosts.items() if i.foreign}
 
         def block(request_url: str) -> bool:
-            return (urlsplit(request_url).hostname or "").lower() in foreign
+            return url_host(request_url) in foreign
 
         # Normal, cut off, normal again: what changed on its own during the experiment
         # (a news feed, "5 минут назад") differs between the two normal loads.
@@ -534,7 +535,7 @@ async def run_cutoff(
             "(она перезагрузилась или ушла на другой адрес).",
         )
         return unread, PageCutoff(), {}
-    blocked = {(urlsplit(u).hostname or "").lower() for u in cut.blocked}
+    blocked = {url_host(u) for u in cut.blocked}
     result = compare(
         base1.dom,
         base2.dom,

@@ -59,12 +59,20 @@ check `python3 --version` and upgrade Python, or download the ready exe.
 <summary>Other ways: from source and Docker</summary>
 
 From source, `Suveren.bat` opens the same menu: download the repository (Code → Download ZIP),
-unpack it and run the batch file — on first launch it installs everything it needs.
+unpack it and run the batch file — Python 3.11+ is required (the Windows `py` launcher is supported). The launcher reuses a working project `.venv` or installs dependencies on first use. The standalone EXE does not need Python.
+
+On Linux with standard Docker (no UID remapping), run from the directory containing the Dockerfile as a regular user, not root:
 
 ```bash
-docker build -t suveren https://github.com/marsilid/suveren.git
-docker run --rm -v "$PWD:/work" suveren scan example.ru
+docker build -t suveren .
+mkdir -p "$PWD/suveren-out"
+docker run --rm --user "$(id -u):$(id -g)" \
+  --env HOME=/work --env SUVEREN_CACHE=/work/.suveren-cache \
+  --mount "type=bind,source=$PWD/suveren-out,target=/work" \
+  suveren scan example.ru
 ```
+
+Replace `example.ru` with your own domain. The report goes to `suveren-out/reports/`, and cache and settings stay in `suveren-out/`. For rootless Docker or `userns-remap`, use a Docker-managed volume or configure permissions on the dedicated host directory.
 
 </details>
 
@@ -73,8 +81,10 @@ docker run --rm -v "$PWD:/work" suveren scan example.ru
 - **What breaks with the next round of sanctions?** DNS, mail, hosting, CDN, site builder,
   registrar, certificate, scripts and widgets. An independence grade from A to F and a migration
   plan.
-- **Does the site comply with 152-FZ?** The privacy policy and its contents, consent in forms,
-  cookies and whether refusing them works (in the browser), cross-border transfer, the register
+- **What should the owner check under 152-FZ?** The privacy policy and its contents, consent in forms,
+  signs of a cookie notice, and tracker requests observed before any interaction in browser mode.
+  Whether a visitor sees the notice, cookies are stored, or rejection works must be tested
+  manually. It also checks for indications of cross-border transfer, the register
   of personal-data operators, Google and Apple sign-in, Instagram and Facebook links without the
   note that Meta is banned, ad labelling. The total of possible administrative fines.
 - **Does the site open in Russia?** The domain and IPs in the block list, blocked services on the
@@ -95,7 +105,7 @@ takes payments" = phishing in the company's name.
 
 The report is saved to `reports/` and opens in the browser. On top: grades, fines and what to fix
 first; under each problem — the evidence, the article of law and how to fix it. It can also be
-saved as PDF or Word, as a one-page summary for management, or under your studio's brand.
+saved as PDF or Word, as a management brief (usually one A4 page), or under your studio's brand.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/report-dark.png">
@@ -154,10 +164,11 @@ pages. No port scanning, no password guessing.
   outdated TLS 1.0 and 1.1 and opens pages of subdomains that point to external services. The
   site sees your IP, as with a normal visit.
 - **`--browser` and `--profile deep`** open pages in a browser, so the site's JavaScript runs on
-  your computer. The browser is sandboxed and cannot reach your network or download files.
-- **`--own-site`** goes deeper on **your own** site: `.git` and `.env` files, TLS ciphers, mail
-  servers, and with `--form-leaks` data leaking from forms. It runs only after ownership is
-  proven (`suveren verify`).
+  your computer. The browser is sandboxed and cannot reach your network, download files, or
+  automatically click page controls, including cookie banners.
+- **`--own-site`** goes deeper on **your own** site: service files and TLS, plus form data exposure
+  with `--form-leaks`. Active actions are restricted to the exact confirmed HTTPS origin
+  (`suveren verify`). Website proof does not authorize direct checks of its mail servers.
 
 For every check, [docs/checks.md](docs/checks.md) says what it does to the site and what the
 person running it risks. Where data goes with `--dns ru` is in the

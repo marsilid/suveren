@@ -1,8 +1,7 @@
 """Checks for the owner's own site only (--own-site, after ownership.verify).
 
-They ask for what a visitor never asks: service files left on the server, weak TLS
-ciphers, the mail servers' STARTTLS. Never run against someone else's site, never in
-batch.
+They ask for service files and TLS on the confirmed website only, never in batch.
+Website proof does not authorize direct checks of a mail server.
 
 * Exposed files (OWASP WSTG-CONF-04/05): /.git/HEAD and /.git/config give away the
   source code, /.env usually passwords and keys. Only the file's own format counts: a
@@ -10,8 +9,6 @@ batch.
 * TLS in depth: the certificate's key and signature, and whether the server agrees to
   3DES or RC4 (RFC 7465, RFC 8429). OCSP stapling is not checked: Python's TLS does not
   show it, and the report says so.
-* Mail: STARTTLS on each MX (port 25) and DANE TLSA records (RFC 7672). Port 25 is often
-  closed for home and cloud networks: then the answer is "not checked".
 """
 
 from __future__ import annotations
@@ -23,7 +20,6 @@ import smtplib
 import ssl
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from urllib.parse import urljoin, urlsplit
 
 import httpx
 from cryptography import x509
@@ -32,9 +28,10 @@ from cryptography.hazmat.primitives.asymmetric import ec, ed448, ed25519, rsa
 from suveren.checks import Check, Evidence, Status
 from suveren.collect import parse_mx
 from suveren.dnsutil import DnsLookupError, DnsResolver
-from suveren.errors import TIMEOUTS
+from suveren.errors import TIMEOUTS, ModuleError
 from suveren.net import open_public, public_addresses
-from suveren.utils import registrable_domain
+from suveren.ownership import authorized_https
+from suveren.utils import join_url
 
 GROUP_OWN = "Свой сайт"
 
@@ -57,20 +54,18 @@ MAX_REDIRECTS = 3
 
 
 async def get_on_site(client: httpx.AsyncClient, url: str, host: str) -> httpx.Response:
-    """GET that follows redirects only while they stay on the site: a site that sends
-    example.ru to www.example.ru answers every path with 301, and the files are on www.
-    A redirect to another site is the answer itself: nothing is asked there."""
-    site = registrable_domain(host)
+    """Keep the request and all redirects within the exact confirmed HTTPS origin."""
+    if not authorized_https(url, host):
+        raise ModuleError("адрес вне подтверждённого HTTPS-сайта")
     resp = await client.get(url, follow_redirects=False)
     for _ in range(MAX_REDIRECTS):
         location = resp.headers.get("location")
         if not resp.is_redirect or not location:
             break
-        target = urljoin(str(resp.url), location)
-        parts = urlsplit(target)
-        if parts.scheme not in ("http", "https") or not parts.hostname:
-            break
-        if registrable_domain(parts.hostname) != site or target == str(resp.url):
+        target = join_url(str(resp.url), location)
+        if target is None or not authorized_https(target, host):
+            raise ModuleError("перенаправление за пределы подтверждённого HTTPS-сайта")
+        if target == str(resp.url):
             break
         resp = await client.get(target, follow_redirects=False)
     return resp
@@ -83,7 +78,10 @@ async def exposed_files_check(client: httpx.AsyncClient, host: str) -> Check:
     for path in SERVICE_FILES:
         try:
             resp = await get_on_site(client, f"https://{host}{path}", host)
-        except (httpx.HTTPError, ValueError, *TIMEOUTS):
+        except (httpx.HTTPError, ModuleError, ValueError, *TIMEOUTS):
+            errors += 1
+            continue
+        if resp.status_code not in (200, 401, 403, 404, 410):
             errors += 1
             continue
         if looks_like(path, resp.status_code, resp.text):
@@ -101,8 +99,14 @@ async def exposed_files_check(client: httpx.AsyncClient, host: str) -> Check:
         )
         check.evidence = [Evidence("url", "Открыт", u) for u in found]
         return check
-    if errors == len(SERVICE_FILES):
-        return Check(GROUP_OWN, title, Status.UNKNOWN, "Не проверено: сайт не ответил.")
+    if errors:
+        return Check(
+            GROUP_OWN,
+            title,
+            Status.UNKNOWN,
+            f"Проверка неполная: для {errors} из {len(SERVICE_FILES)} путей нет однозначного "
+            "ответа в пределах подтверждённого HTTPS-сайта.",
+        )
     return Check(
         GROUP_OWN,
         title,
@@ -302,9 +306,29 @@ def mail_transport_check(items: list[MxTransport]) -> Check:
 
 
 async def run_own_site_checks(
-    client: httpx.AsyncClient, resolver: DnsResolver, host: str, domain: str, timeout: float
+    client: httpx.AsyncClient,
+    host: str,
+    timeout: float,
+    *,
+    authorized_host: str | None = None,
+    only: frozenset[str] | set[str] | None = None,
 ) -> list[Check]:
-    checks = [await exposed_files_check(client, host)]
-    checks.append(deep_tls_check(await probe_deep_tls(host, timeout)))
-    checks.append(mail_transport_check(await collect_mail_transport(resolver, domain, timeout)))
+    if not authorized_host or authorized_host != host:
+        raise ModuleError("активные проверки требуют подтверждения именно указанного сайта")
+    checks = []
+    if only is None or "SUV-OWN-001" in only:
+        checks.append(await exposed_files_check(client, host))
+    if only is None or "SUV-OWN-002" in only:
+        checks.append(deep_tls_check(await probe_deep_tls(host, timeout)))
+    # Proof for the website does not authorize connections to its mail provider.
+    if only is None or "SUV-OWN-003" in only:
+        checks.append(
+            Check(
+                GROUP_OWN,
+                "Почтовые серверы: STARTTLS и DANE",
+                Status.UNKNOWN,
+                "Не проверено: подтверждение веб-сайта не даёт разрешения на прямую "
+                "проверку почтовых серверов. Пассивные проверки почты доступны отдельно.",
+            )
+        )
     return checks

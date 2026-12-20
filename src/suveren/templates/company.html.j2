@@ -15,7 +15,8 @@
   {% set unk = report.checks | selectattr("status.value", "equalto", "unknown") | list %}
   {% set sanc = report.checks | selectattr("id", "equalto", "SUV-CO-003") | first %}
   <p class="card verdict">
-    {% if rec %}{% if rec.active %}<b>Действующая организация.</b>{% else %}<b>Прекратила деятельность.</b>{% endif %}{% endif %}
+    {% if verdict.value == "fail" %}<b>Есть проблемы.</b>{% elif verdict.value == "warn" %}<b>Есть вопросы.</b>{% elif verdict.value == "unknown" %}<b>Недостаточно данных.</b>{% else %}<b>В выполненных проверках проблем не найдено.</b>{% endif %}
+    {% if rec %}{% if rec.active is none %}<b>Статус деятельности не определён.</b>{% elif rec.active %}<b>Действующая организация.</b>{% else %}<b>Прекратила деятельность.</b>{% endif %}{% endif %}
     {% if report.hits %} В санкционных списках {{ report.hits | length | plural("найдена", "найдены", "найдено") }} {{ report.hits | length }} {{ report.hits | length | plural("похожая запись", "похожие записи", "похожих записей") }} — это могут быть другие юрлица, проверьте вручную ниже.{% elif sanc and sanc.status.value == "ok" %} В санкционных списках не найдена.{% else %} Санкционные списки проверены не полностью.{% endif %}
     {% if bad | length %} {{ bad | length }} {{ bad | length | plural("проверка требует", "проверки требуют", "проверок требуют") }} внимания.{% endif %}
     {% if unk | length %} {{ unk | length }} {{ unk | length | plural("проверку", "проверки", "проверок") }} выполнить не удалось.{% endif %}
@@ -38,7 +39,7 @@
         <tr><th>ОГРН</th><td class="nowrap">{{ rec.ogrn or "—" }}</td></tr>
         {% if rec.kpp %}<tr><th>КПП</th><td class="nowrap">{{ rec.kpp }}</td></tr>{% endif %}
         <tr><th>Дата регистрации</th><td>{{ rec.registered.strftime("%d.%m.%Y") if rec.registered else "—" }}</td></tr>
-        <tr><th>Статус</th><td>{% if rec.active %}<span class="badge sev-ok"><span>действующая</span></span>{% else %}<span class="badge sev-high"><span>прекратила деятельность {{ rec.terminated.strftime("%d.%m.%Y") }}</span></span>{% endif %}</td></tr>
+        <tr><th>Статус</th><td>{% if rec.active is none %}<span class="badge">не определён</span>{% elif rec.active %}<span class="badge sev-ok"><span>действующая</span></span>{% else %}<span class="badge sev-high"><span>прекратила деятельность {{ rec.terminated.strftime("%d.%m.%Y") }}</span></span>{% endif %}</td></tr>
         {% if rec.head %}<tr><th>Руководитель</th><td>{{ rec.head }}</td></tr>{% endif %}
         {% if rec.region %}<tr><th>Регион</th><td>{{ rec.region }}</td></tr>{% endif %}
         {% else %}
@@ -54,8 +55,8 @@
   <div class="card checks">
     {% for c in report.checks %}
     <div class="check" data-st="{{ c.status.value }}"{% if c.id %} id="{{ c.id }}"{% endif %}>
-      <span class="icon st-{{ c.status.value }}" title="{{ c.status.ru }}"><span>{{ c.status.icon }}</span></span>
-      <h3>{{ c.title }}{% if c.id %} <a class="cid" href="#{{ c.id }}">{{ c.id }}</a>{% endif %} <span class="badge badge-sm st-{{ c.status.value }}"><span>{{ c.status.ru }}</span></span></h3>
+      <span class="icon st-{{ c.status.value }}" aria-hidden="true"><span>{{ c.status.icon }}</span></span>
+      <h3>{{ c.title }}{% if c.id %} <a class="cid" href="#{{ c.id }}" aria-label="{{ c.id }}: ссылка на эту проверку">{{ c.id }}</a>{% endif %} <span class="badge badge-sm st-{{ c.status.value }}"><span>{{ c.status.ru }}</span></span></h3>
       {% if c.details %}<p>{{ c.details }}{% if c.link | web_url %} <a href="{{ c.link | web_url }}" target="_blank" rel="noopener">открыть</a>{% endif %}</p>{% endif %}
       {% if c.recommendation and c.status.value != "ok" %}<p class="fix">{{ c.recommendation }}</p>{% endif %}
       {% set where = c.evidence | selectattr("what", "equalto", "Источник") | map(attribute="value") | list %}

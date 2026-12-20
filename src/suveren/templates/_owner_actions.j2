@@ -1,0 +1,27 @@
+{% macro row(task) %}
+  <li class="owner-task"{% if task.anchor %} id="{{ task.anchor }}"{% endif %}>
+    <h4>{{ task.title }}</h4>
+    <p class="task-owner"><b>Кому:</b> {{ task.owner }}</p>
+    <p>{{ task.detail | linkify }}</p>
+    {% if task.links %}
+    <div class="task-links"><span>В отчёте:</span>
+    {% for ref in task.links %}<a href="#{{ ref.anchor }}">{{ ref.label }}</a>{% endfor %}
+    </div>
+    {% endif %}
+  </li>
+{% endmacro %}
+<h2 id="todo">Что сделать в первую очередь</h2>
+{% for section in owner_action_groups %}
+<section class="card task-group" aria-labelledby="task-{{ section.key }}">
+  <h3 id="task-{{ section.key }}">{{ section.label }}</h3>
+  <ul class="task-list">{% for task in section.items[:2] %}{{ row(task) }}{% endfor %}</ul>
+  {% if section.items | length > 2 %}
+  {% set rest = section.items | length - 2 %}
+  <details class="task-more"><summary>Ещё {{ rest }} {{ rest | plural("задача", "задачи", "задач") }}</summary>
+    <ul class="task-list">{% for task in section.items[2:] %}{{ row(task) }}{% endfor %}</ul>
+  </details>
+  {% endif %}
+</section>
+{% else %}
+<p class="card muted-note">По имеющимся результатам задач не выделено. Это не подтверждает, что все возможные проверки выполнены.</p>
+{% endfor %}

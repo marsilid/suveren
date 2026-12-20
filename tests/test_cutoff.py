@@ -161,11 +161,15 @@ def test_infra_level():
         return Dependency(category, service, country, "", Severity.HIGH)
 
     bad = infra_check([dep(Category.DNS, "Cloudflare", "US"), dep(Category.MAIL, "Gmail", "US")])
-    assert bad.status is Status.FAIL and bad.id == "SUV-CUT-001"
-    assert "целиком" in bad.details and "почта" in bad.details
+    assert bad.status is Status.WARN and bad.id == "SUV-CUT-001"
+    assert "переключение на резерв не проверялись" in bad.details
     mail_only = infra_check([dep(Category.MAIL, "Gmail", "US")])
     assert mail_only.status is Status.WARN
-    assert infra_check([dep(Category.DNS, "Selectel", "RU")]).status is Status.OK
+    assert infra_check([dep(Category.DNS, "Selectel", "RU")]).status is Status.UNKNOWN
+    mixed = infra_check(
+        [dep(Category.DNS, "Selectel", "RU"), dep(Category.DNS, "Cloudflare", "US")]
+    )
+    assert mixed.status is Status.WARN and "также видны российские" in mixed.details
 
 
 def test_cutoff_runs_on_request_or_in_deep_profile():

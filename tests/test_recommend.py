@@ -20,8 +20,10 @@ def test_rules_on_any_page_are_enough():
     assert check(home).status is Status.WARN
     footer = '<a href="/docs/recs">Правила применения рекомендательных технологий</a>'
     result = check(home, footer)
-    assert result.status is Status.OK and "Правила применения" in result.details
-    assert check('<a href="/legal/recommendation-rules">Правила</a>').status is Status.OK
+    assert result.status is Status.UNKNOWN and "Правила применения" in result.details
+    assert "не проверялись" in result.details
+    assert check('<a href="/legal/recommendation-rules">Правила</a>').status is Status.UNKNOWN
+    assert check("<p>Здесь упоминаются рекомендательные технологии</p>").status is Status.UNKNOWN
 
 
 def test_the_same_list_for_everyone_is_not_a_case():

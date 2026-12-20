@@ -1,0 +1,58 @@
+  <div class="audit-heading">
+    <h1>{{ report.target }}</h1>
+    {% if overview.requested_path or overview.opened_url or overview.page_count is not none %}
+    <p class="audit-scope">
+      {% if overview.requested_path %}<span>Старт: <code>{{ overview.requested_path }}</code>{% if overview.requested_scheme %} ({{ overview.requested_scheme | upper }}){% endif %}</span>{% elif overview.opened_url %}<span>Адрес ответа: <code>{{ overview.opened_url }}</code></span>{% endif %}
+      {% if overview.page_count is not none %}<span>Проверено страниц: <b>{{ overview.page_count }}</b></span>{% endif %}
+      {% if overview.rendered and not report.browser_incomplete %}<span>Режим: браузер</span>{% endif %}
+    </p>
+    {% endif %}
+    {% if overview.redirected %}<p class="audit-detail">После перенаправления: <code>{{ overview.opened_url }}</code>.</p>{% endif %}
+    {% if overview.start_page_problem %}<p class="audit-detail">Стартовая страница не вошла в число проверенных: {{ overview.start_page_problem }}.</p>{% endif %}
+    {% if overview.inner_pages %}<p class="audit-detail">Внутренние страницы: учтено {{ overview.inner_pages[0] }} из {{ overview.inner_pages[1] }} попыток.</p>{% endif %}
+    {% if overview.domain and ((overview.requested_path and overview.requested_path != '/') or overview.domain != report.target or overview.redirected) %}
+    <p class="audit-detail">DNS и почта относятся к домену <b>{{ overview.domain }}</b>, а не к отдельной странице.</p>
+    {% endif %}
+  </div>
+  <section class="card audit-hero" id="summary" aria-label="Итог аудита">
+    <div class="audit-primary">
+      <h2 class="audit-eyebrow">Общая оценка</h2>
+      <p class="audit-score"><strong>{{ overall.score }}</strong><span> / 100</span></p>
+      {% if overall.label | length > 1 %}
+      <p class="audit-coverage"><b>Результат неполный.</b>{% if overview.gap %} Без результата: {{ overview.gap[0] }} из {{ overview.gap[1] }} проверок.{% endif %}{% if overview.missed %} Не проверены: {{ overview.missed | join(', ') }}.{% endif %}</p>
+      {% elif not report.checks %}<p class="audit-coverage">Оценены только зависимости сайта.</p>{% endif %}
+      {% if owner_action_groups %}
+      {% set first_task = owner_action_groups | map(attribute='items') | sum(start=()) | min(attribute='priority') %}
+      <div class="audit-next">
+        <p><b>С чего начать:</b> {{ first_task.title }}</p>
+        <a class="audit-cta" href="#todo">К действиям <span aria-hidden="true">↓</span></a>
+      </div>
+      {% else %}<p class="audit-coverage">В выбранном объёме нет приоритетных задач.</p>{% endif %}
+      {% if overview.accepted_risks %}<p class="audit-coverage">Проверок с принятым риском: {{ overview.accepted_risks }}. Их результаты остаются в отчёте.</p>{% endif %}
+    </div>
+    <div class="audit-secondary">
+      <h3>Независимость <span>{{ report.score }} / 100</span></h3>
+      <p>Отдельная оценка зависимостей сайта.{% if report.independence_incomplete %} Охват зависимостей неполный.{% endif %}</p>
+      {% if overview.known %}
+      <p><b>Зависимости по стране владельца</b><br>
+        {% for name, count in overview.countries[:3] %}{{ name }}: {{ count }} из {{ overview.known }}{% if not loop.last %}; {% endif %}{% endfor %}{% if overview.countries | length > 3 %}; ещё стран: {{ overview.countries | length - 3 }}{% endif %}.
+        {% if overview.unidentified %}Не вошли в подсчёт: {{ overview.unidentified }} (страна неизвестна).{% endif %}
+      </p>
+      {% elif overview.unidentified %}<p>Зависимости с неизвестной страной владельца: {{ overview.unidentified }}. Распределения по странам нет.</p>{% else %}<p>Распознанных зависимостей нет.</p>{% endif %}
+    </div>
+    <details class="audit-method">
+      <summary>Что вошло в оценку</summary>
+      <div class="audit-method-content">
+        <div class="audit-letter grade-{{ overall.grade }}{% if overall.label|length > 1 %} grade-partial{% endif %}">{{ overall.label }}</div>
+        <p>Основание оценки: {{ overall.scope }}.</p>
+        {% if overview.inner_skips %}<p>Что не вошло в число внутренних страниц: {% for label, count in overview.inner_skips %}{{ label }}: {{ count }}{% if not loop.last %}; {% endif %}{% endfor %}.</p>{% endif %}
+      </div>
+    </details>
+  </section>
+  <div class="tiles">
+    {% for tile in tiles %}
+    {% set tile_value %}<span class="tile-value{% if not tile.value.isdigit() %} tile-text{% endif %}">{{ tile.value }}</span><span class="tile-label">{{ tile.caption | default(tile.label) }}</span>{% endset %}
+    {% if tile.href %}<a class="tile tone-{{ tile.tone }}" href="{{ tile.href }}"{% if tile.hint %} aria-label="{{ tile.caption | default(tile.label) }}: {{ tile.value }}. {{ tile.hint }}"{% endif %}>{{ tile_value }}</a>
+    {% else %}<div class="tile tone-{{ tile.tone }}">{{ tile_value }}</div>{% endif %}
+    {% endfor %}
+  </div>

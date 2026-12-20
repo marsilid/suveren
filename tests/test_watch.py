@@ -17,7 +17,7 @@ GROUP = "Безопасность сайта"
 
 
 def report(host, hsts=Status.OK, ga=False):
-    r = Report(host, checks=[Check(GROUP, TITLE, hsts, "")])
+    r = Report(host, requested_path="/", checks=[Check(GROUP, TITLE, hsts, "")])
     if ga:
         r.dependencies = [Dependency(Category.ANALYTICS, "Google Analytics", "US", "gtag.js")]
     return r
@@ -55,8 +55,10 @@ def test_rounds_compare_with_the_last_report_and_log_changes(tmp_path):
 def test_a_failed_site_is_logged_and_old_reports_are_pruned(tmp_path):
     folder = tmp_path / "a.ru"
     folder.mkdir()
+    extra = folder / "owner-notes.json"
+    extra.write_text('{"keep": true}', encoding="utf-8")
     for i in range(KEEP_REPORTS + 5):
-        (folder / f"2026010{i:03d}.json").write_text(json.dumps(report("a.ru").to_dict()))
+        (folder / f"20260101-0000{i:02d}.json").write_text(json.dumps(report("a.ru").to_dict()))
 
     async def scan(host):
         if host == "b.ru":
@@ -66,7 +68,8 @@ def test_a_failed_site_is_logged_and_old_reports_are_pruned(tmp_path):
     results = asyncio.run(watch_round(["a.ru", "b.ru"], tmp_path, scan))
     assert results[0].changes is not None and results[0].changes.empty
     assert results[1].error == "сайт не ответил"
-    assert len(list(folder.glob("*.json"))) == KEEP_REPORTS
+    assert len(list(folder.glob("2026*.json"))) == KEEP_REPORTS
+    assert extra.read_text(encoding="utf-8") == '{"keep": true}'
     assert "b.ru: не проверен" in (tmp_path / "changes.log").read_text("utf-8")
 
 

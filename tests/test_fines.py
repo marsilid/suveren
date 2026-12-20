@@ -1,7 +1,7 @@
 from rich.console import Console
 
 from suveren.checks import GROUP_152, GROUP_LAWS, Check, Status
-from suveren.fines import DISCLAIMER, estimate, rub, span
+from suveren.fines import DISCLAIMER, KOAP_1311, estimate, rub, span
 from suveren.models import Report
 from suveren.report import render_html
 from suveren.view import fines_line
@@ -19,6 +19,15 @@ VIOLATIONS = [
     check("Согласие на обработку в формах", Status.WARN, details="не найдено согласия на …"),
     check("Реестр операторов персональных данных", Status.WARN),  # possible, ч. 10
 ]
+
+
+def test_json_retains_packaged_article_url_but_not_scanned_link_parameters():
+    observed = check("Политика обработки персональных данных", Status.FAIL)
+    observed.link = "https://example.invalid/policy?sample=value"
+    report = Report("example.invalid", checks=[observed])
+    data = report.to_dict()
+    assert data["fines"]["items"][0]["url"] == KOAP_1311
+    assert data["checks"][0]["link"] == "https://example.invalid/policy"
 
 
 def test_total_counts_problems_and_lists_warnings():
@@ -136,10 +145,14 @@ def test_one_page_summary_for_a_director():
     assert "сводка для руководителя" in html
     assert "Общая оценка:" in html and "Главные риски и что сделать" in html
     assert "До 60 тыс. ₽" in html and "при условиях" in html
-    assert html.count("<li") <= 5
+    assert 1 <= html.count('class="client-task-meta"') <= 3
     assert "Content-Security-Policy" in html
-    clean = render_summary_html(Report("example.ru"))
+    clean = render_summary_html(
+        Report("example.ru", checks=[check("Политика обработки персональных данных", Status.OK)])
+    )
     assert "Серьёзных рисков не найдено" in clean and "Штрафы" not in clean
+    empty = render_summary_html(Report("example.ru"))
+    assert "Проверки по разделам не выполнялись" in empty
 
 
 def test_small_business_is_fined_as_a_sole_trader_or_half_the_company():

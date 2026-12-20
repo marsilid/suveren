@@ -5,12 +5,11 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
-from urllib.parse import urlsplit
 
 from suveren import services as db
-from suveren.collect import DNS_SECTIONS, Facts, HostInfo, NetInfo
+from suveren.collect import DNS_SECTIONS, Facts, HostInfo, NetInfo, bot_wall
+from suveren.crawl import same_page_site
 from suveren.models import Category, Dependency, Finding, Report, Severity
-from suveren.page import page_code
 from suveren.services import Service
 from suveren.utils import country_name, registrable_domain
 
@@ -52,7 +51,7 @@ _LEGAL_FORMS = frozenset(
 )
 OWN_NETWORK_NOTE = (
     "Похоже, это собственная сеть компании, а не внешний провайдер: отключить её по решению "
-    "третьей стороны сложнее, но серверы находятся за рубежом."
+    "третьей стороны сложнее. Страна сети не определяет место хранения данных."
 )
 
 
@@ -117,14 +116,13 @@ def _from_network(
     country = net.country if net else None
     name = (net.as_name if net else None) or fallback
     dep = Dependency(category=category, service=name, country=country, evidence=evidence)
-    if net is not None and net.located == "RU" and dep.foreign:
-        # Only the network's registration is known for an unknown server, and some
-        # Russian hosters' networks are registered abroad: the server itself stands in
-        # Russia, so it is not called foreign and no move is advised (borisdenis, 2.2.3).
-        dep.note = f"Сеть записана на {country_name(country)}, но сервер стоит в России" + (
-            f" (по базе {geo_origin})." if geo_origin else "."
-        )
-        dep.country = "RU"
+    if net is not None and net.located:
+        dep.located, dep.located_by = net.located, geo_origin
+        if country and net.located != country:
+            dep.note = (
+                f"Сеть: {country_name(country)}; геолокация адреса: {country_name(net.located)}"
+                + (f" ({geo_origin})." if geo_origin else ".")
+            )
     if dep.foreign:
         dep.severity = category.info.severity
     return dep
@@ -132,10 +130,10 @@ def _from_network(
 
 def _merge(deps: Iterable[Dependency]) -> list[Dependency]:
     """One row per (category, service); evidence is joined."""
-    merged: dict[tuple[Category, str, str | None], Dependency] = {}
+    merged: dict[tuple[Category, str, str | None, str | None], Dependency] = {}
     for dep in deps:
         # Two servers of one network in different countries stay two rows (PD-007).
-        key = (dep.category, dep.service, dep.located)
+        key = (dep.category, dep.service, dep.country, dep.located)
         if key in merged:
             existing = merged[key]
             if dep.evidence not in existing.evidence:
@@ -223,7 +221,8 @@ def find_dependencies(facts: Facts) -> tuple[list[Dependency], list[str]]:
     deps += _server_deps(Category.MAIL, facts.mx, db.by_mx, "MX", facts.domain, origin)
 
     hidden_origin = False
-    edge = _edge(facts.headers)
+    headers = {} if facts.external_landing else facts.headers
+    edge = _edge(headers)
     for net in facts.web:
         evidence = f"IP {net.ip}" + (f" (AS{net.asn})" if net.asn else "")
         service = db.by_network(net.asn, net.as_name)
@@ -234,7 +233,7 @@ def find_dependencies(facts: Facts) -> tuple[list[Dependency], list[str]]:
         # Only when the network's owner is unknown: hh.ru, 2gis.ru and tbank.ru answer
         # "Server: ddos-guard"/"qrator" from their own networks, which say more.
         if service is None and net.asn is None and not net.as_name:
-            shield = _shield(facts.headers)
+            shield = _shield(headers)
             if shield:
                 service, evidence = shield[0], f"{evidence}, заголовок server: {shield[1]}"
         if service:
@@ -267,17 +266,24 @@ def find_dependencies(facts: Facts) -> tuple[list[Dependency], list[str]]:
         else:
             deps.append(Dependency(Category.TLS, facts.tls_issuer, None, "сертификат"))
 
-    page_text = page_code(facts.html, links=False) + "\n" + "\n".join(facts.loaded_urls)
     found: set[str] = set()
     own = facts.domain  # the site's own hosts are not a dependency on itself
-    for service, matched in db.scan_page(page_text, own_domain=own):
-        assert service.category is not None
-        deps.append(_from_service(service.category, service, matched))
-        found.add(service.name)
-    # Services that appear only on inner pages say where they were seen.
+    if not facts.page_unseen:
+        for service, matched in db.page_services(facts.html, facts.loaded_urls, own_domain=own):
+            assert service.category is not None
+            deps.append(_from_service(service.category, service, matched))
+            found.add(service.name)
+    # Services that appear only on readable inner pages say where they were seen.
+    base = facts.final_url or f"https://{facts.host}{facts.start_path}"
     for extra in facts.extra_pages:
-        text = page_code(extra.html, links=False) + "\n" + "\n".join(extra.loaded_urls)
-        for service, matched in db.scan_page(text, own_domain=own):
+        if (
+            facts.external_landing
+            or not same_page_site(base, extra.url)
+            or not extra.html.strip()
+            or bot_wall(extra.status, extra.html)
+        ):
+            continue
+        for service, matched in db.page_services(extra.html, extra.loaded_urls, own_domain=own):
             if service.name in found:
                 continue
             assert service.category is not None
@@ -302,7 +308,7 @@ def build_findings(deps: list[Dependency]) -> list[Finding]:
         description = category.info.risk
         if category in REDUNDANT_LAYERS and any(d.foreign is False for d in in_cat):
             severity = severity.lower()
-            description += " Часть серверов находится в России, это снижает риск."
+            description += " Есть также российский провайдер; работу резерва не проверяли."
         notes = _join_unique(d.note for d in foreign)
         if notes:
             description += " " + " ".join(notes)
@@ -326,15 +332,13 @@ def build_findings(deps: list[Dependency]) -> list[Finding]:
 
 def redirect_target(facts: Facts) -> str | None:
     """The other registrable domain the homepage redirected to, if any."""
-    host = urlsplit(facts.final_url or "").hostname
-    if not host:
-        return None
-    target = registrable_domain(host.lower())
-    return target if target != facts.domain else None
+    return facts.external_landing
 
 
 def analyze(facts: Facts, started_at: datetime | None = None) -> Report:
-    report = Report(target=facts.host)
+    report = Report(
+        target=facts.host, requested_path=facts.start_path, requested_scheme=facts.start_scheme
+    )
     if started_at is not None:
         report.started_at = started_at
     deps, notes = find_dependencies(facts)
@@ -342,10 +346,32 @@ def analyze(facts: Facts, started_at: datetime | None = None) -> Report:
     report.findings = build_findings(deps)
     report.facts = facts.to_dict()
     report.notes = facts.notes + notes
+    known = sum(dep.foreign is not None for dep in deps)
+    report.facts["jurisdiction_coverage"] = {"known": known, "total": len(deps)}
+    if known < len(deps):
+        report.notes.append(
+            f"Страна владельца определена для {known} из {len(deps)} зависимостей. "
+            "Остальные не считаются ни российскими, ни иностранными: оценки не выше B."
+        )
+    if facts.inner_skipped:
+        names = {
+            "external": "переход за пределы сайта",
+            "truncated": "достигнут лимит размера",
+            "unreadable": "не удалось прочитать страницу",
+            "duplicate": "повтор страницы",
+        }
+        breakdown = "; ".join(
+            f"{names[k]}: {v}" for k, v in facts.inner_skipped.items() if k in names
+        )
+        report.notes.append(
+            f"Из выбранных внутренних страниц прочитано: {len(facts.extra_pages)} "
+            f"из {facts.inner_attempted}. Исключены: {breakdown}."
+        )
     if facts.dns_unanswered:
         unseen = ", ".join(DNS_SECTIONS[k] for k in facts.dns_unanswered)
         report.notes.append(
-            f"DNS сайта не ответил, поэтому не проверены: {unseen}. Сервисы за ними не видны, "
+            f"DNS сайта не ответил полностью, поэтому не до конца проверены: {unseen}. "
+            "Сервисы за пропущенными ответами не видны, "
             "а не отсутствуют: оценки не выше B. Повторите проверку позже."
         )
     problem = facts.page_problem
@@ -362,9 +388,12 @@ def analyze(facts: Facts, started_at: datetime | None = None) -> Report:
             if facts.home_error
             else f"{named} проанализировать не удалось: {facts.page_unseen or problem}."
         )
-        report.notes.append(
-            f"{why} Скрипты и виджеты не проверены{cap}, проверка 152-ФЗ неполная.{hint}"
+        scripts = (
+            "Скрипты и виджеты не проверены"
+            if facts.page_unseen
+            else "Статические признаки в коде учтены, полный состав скриптов не проверен"
         )
+        report.notes.append(f"{why} {scripts}{cap}, проверка 152-ФЗ неполная.{hint}")
     elif facts.html:
         pages = 1 + len(facts.extra_pages)
         # A named page is not the home page: the note above says so, this must agree.
@@ -377,7 +406,10 @@ def analyze(facts: Facts, started_at: datetime | None = None) -> Report:
             else f"Проверена только страница {facts.start_path}"
         )
         if facts.rendered:
-            how = "Сайт открывался в браузере, учтены все скрипты, загруженные страницами."
+            how = (
+                "Сайт открывался в браузере; учтены записанные загрузки скриптов "
+                "проверенных страниц."
+            )
         else:
             how = (
                 "Скрипты искались в коде страниц: то, что подгружается скриптами, может не "
@@ -388,9 +420,10 @@ def analyze(facts: Facts, started_at: datetime | None = None) -> Report:
     if moved:
         # pochtabank.ru opens vtb.ru: the report mixed two companies without a word.
         report.notes.append(
-            f"Сайт перенаправляет на другой домен: {moved}. Хостинг, DNS, почта и сертификат "
-            f"измерены у {facts.domain}, а скрипты и проверки страниц — у {moved}. "
-            f"Проверьте {moved} отдельно."
+            f"Сайт перенаправляет за пределы проверяемого адреса: {moved}. Хостинг, DNS, почта "
+            "и сертификат "
+            f"измерены у {facts.domain}. Содержимое и запросы страницы {moved} не приписаны "
+            f"исходному сайту. Проверьте {moved} отдельно."
         )
     if facts.tls_trusted is False:
         report.notes.append(TLS_UNTRUSTED_NOTE)

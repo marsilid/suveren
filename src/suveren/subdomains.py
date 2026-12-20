@@ -73,12 +73,22 @@ def clean_names(raw: list[str], domain: str) -> list[str]:
     return sorted(names)
 
 
-def parse_crtsh(rows: list[dict[str, Any]]) -> list[str]:
-    return [str(r.get("name_value", "")) for r in rows]
+def parse_crtsh(rows: Any) -> list[str]:
+    if not isinstance(rows, list):
+        raise ValueError(f"crt.sh вернул не список ({type(rows).__name__})")
+    return [str(r.get("name_value", "")) for r in rows if isinstance(r, dict)]
 
 
-def parse_certspotter(rows: list[dict[str, Any]]) -> list[str]:
-    return [str(n) for r in rows for n in r.get("dns_names", [])]
+def parse_certspotter(rows: Any) -> list[str]:
+    if not isinstance(rows, list):
+        raise ValueError(f"Cert Spotter вернул не список ({type(rows).__name__})")
+    names: list[str] = []
+    for row in rows:
+        if isinstance(row, dict):
+            values = row.get("dns_names", [])
+            if isinstance(values, list):
+                names += [str(n) for n in values]
+    return names
 
 
 async def _crtsh(client: httpx.AsyncClient, domain: str) -> list[str]:
@@ -97,7 +107,7 @@ async def _crtsh(client: httpx.AsyncClient, domain: str) -> list[str]:
     return []
 
 
-async def _certspotter(client: httpx.AsyncClient, domain: str) -> list[str]:
+async def certspotter_names(client: httpx.AsyncClient, domain: str) -> list[str]:
     """All pages of issuances; the free API returns them in chunks."""
     params = {"domain": domain, "include_subdomains": "true", "expand": "dns_names"}
     names: list[str] = []
@@ -108,7 +118,10 @@ async def _certspotter(client: httpx.AsyncClient, domain: str) -> list[str]:
         if not rows:
             break
         names += parse_certspotter(rows)
-        params["after"] = str(rows[-1].get("id", ""))
+        ids = [r for r in rows if isinstance(r, dict) and "id" in r]
+        if not ids:
+            break
+        params["after"] = str(ids[-1]["id"])
     return names
 
 
@@ -124,7 +137,7 @@ async def ct_subdomains(
     # An empty list is not trusted from one log: overloaded crt.sh answers 200 with
     # "[]" for big sites. The other log is asked, and an empty answer is not cached.
     empty: str | None = None
-    for source, fetch in (("crt.sh", _crtsh), ("Cert Spotter", _certspotter)):
+    for source, fetch in (("crt.sh", _crtsh), ("Cert Spotter", certspotter_names)):
         try:
             names = clean_names(await fetch(client, domain), domain)
         except (httpx.HTTPError, ValueError, AttributeError, *TIMEOUTS) as exc:

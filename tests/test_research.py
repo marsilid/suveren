@@ -33,7 +33,7 @@ CASES = {"lab-good": "магазин", "lab-no-hsts": "магазин", "lab-hos
 def lab_report(name: str) -> Report:
     case = next(c for c in lab.CASES if c.name == name)
     checks = asyncio.run(lab.run_case(case))
-    return Report(case.host, checks=list(checks.values()))
+    return Report(case.host, requested_path="/", checks=list(checks.values()))
 
 
 @pytest.fixture(scope="module")
@@ -42,13 +42,11 @@ def recorded():
 
 
 def test_read_sites_with_types():
-    sites, skipped = read_sites(
-        "a.ru, магазин\nb.ru;блог\nhttps://c.ru/\tмедицина\n\nне сайт\na.ru\n"
-    )
+    sites, skipped = read_sites("a.ru, магазин\nb.ru;блог\nc.ru\tмедицина\n\nне сайт\na.ru\n")
     assert [(s.domain, s.label) for s in sites] == [
         ("a.ru", "магазин"), ("b.ru", "блог"), ("c.ru", "медицина"),
     ]  # fmt: skip
-    assert skipped == ["не сайт"]
+    assert len(skipped) == 1 and "строка 5" in skipped[0] and "не сайт" not in skipped[0]
 
 
 def test_run_is_resumable_and_keeps_raw_reports(tmp_path, recorded):
@@ -92,6 +90,25 @@ def test_unknown_is_not_counted_as_seen():
     assert (len(row.sites), row.checked, row.share) == (1, 1, 1.0)
 
 
+def test_unread_hosting_is_not_a_negative_in_study_denominator():
+    fid = "SUV-DEP-HOSTING"
+    reports = {
+        "known.test": {"findings": [{"id": fid, "title": "Хостинг: пример"}]},
+        "missing.test": {"facts": {"web": [], "dns_unanswered": ["web"]}},
+        "unknown.test": {
+            "facts": {"web": [], "dns_unanswered": []},
+            "dependencies": [{"category": "hosting", "country": None}],
+        },
+        "domestic.test": {
+            "facts": {"web": [{}], "dns_unanswered": []},
+            "dependencies": [{"category": "hosting", "country": "RU"}],
+        },
+    }
+    [row] = aggregate(reports, {})
+    assert row.sites == ["known.test"]
+    assert (row.checked, row.unchecked, row.share) == (2, 2, 0.5)
+
+
 def test_outputs_hide_domains_by_default(recorded, tmp_path):
     reports = {d: r.to_dict() for d, r in recorded.items()}
     rows = aggregate(reports, {f"{n}.ru": t for n, t in CASES.items()})
@@ -128,7 +145,7 @@ def test_research_command(tmp_path, monkeypatch, recorded):
     out = tmp_path / "r"
     result = CliRunner().invoke(app, ["research", str(sites), "--out", str(out)])
     assert result.exit_code == 0, result.output
-    assert "Сводка по 2 сайтам" in result.output and "пропущена" in result.output
+    assert "Неполная сводка по 2 сайтам" in result.output and "пропущена" in result.output
     again = CliRunner().invoke(app, ["research", str(sites), "--out", str(out), "--summary-only"])
     assert again.exit_code == 0 and "проверено сейчас" not in again.output
 

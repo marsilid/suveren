@@ -94,7 +94,7 @@ def test_the_summary_keeps_the_case_of_the_scope(monkeypatch):
     )
     walled = analyze(make_facts(**DOMESTIC, page_status=403, html="<p>Access denied</p>"))
     summary = report_module.render_summary_html(walled)
-    assert ">B?</div>" in summary
+    assert "Класс: <b>B?</b>" in summary
     assert "Проверено: почта; оценка не выше B." in summary
 
 
@@ -125,7 +125,7 @@ def test_mixed_ns_lowers_severity():
     )
     f = finding(analyze(facts), Category.DNS)
     assert f.severity == Severity.MEDIUM
-    assert "Часть серверов находится в России" in f.description
+    assert "работу резерва не проверяли" in f.description
 
 
 def test_cdn_ip_is_cdn_not_hosting():

@@ -89,7 +89,7 @@ def offline(monkeypatch, tmp_path):
     monkeypatch.setattr(scan_module, "collect", collect)
     monkeypatch.setattr(scan_module, "make_client", make_client)
     monkeypatch.setattr(cli_module, "make_client", make_client)
-    # Plugins open their own client in their own thread (plugins.py).
+    # Other in-process collectors can construct their own client.
     monkeypatch.setattr("suveren.collect.make_client", make_client)
     monkeypatch.setattr(scan_module, "create_resolver", create_resolver)
     monkeypatch.setattr(websec, "probe_tls", probe_tls)
@@ -372,7 +372,7 @@ def test_cutoff_that_breaks_is_not_checked_not_a_crash(offline, monkeypatch, tmp
     )
     assert result.exit_code == 0, result.output
     checks = {c["id"]: c for c in json.loads(out_json.read_text(encoding="utf-8"))["checks"]}
-    assert checks["SUV-CUT-001"]["status"] in ("ok", "warn", "fail")  # the infrastructure part
+    assert checks["SUV-CUT-001"]["status"] == "unknown"  # partial infrastructure evidence
     assert checks["SUV-CUT-002"]["status"] == "unknown"
     assert "браузер упал" in checks["SUV-CUT-002"]["details"]
 
@@ -570,9 +570,13 @@ def test_diff_says_when_the_two_runs_did_not_see_the_same(tmp_path):
 
 def test_diff_header_has_the_overall_grade(tmp_path):
     def report(grade, score):
-        return {"tool": "suveren", "schema_version": "1.6", "target": "x.ru", "grade": "A",
-                "score": 100, "overall_grade": grade, "overall_score": score,
-                "dependencies": [], "checks": []}  # fmt: skip
+        from suveren.models import Report
+
+        return {
+            **Report("x.ru", requested_path="/").to_dict(),
+            "overall_grade": grade,
+            "overall_score": score,
+        }
 
     a, b = tmp_path / "a.json", tmp_path / "b.json"
     a.write_text(json.dumps(report("B", 80)), encoding="utf-8")
@@ -612,7 +616,9 @@ def test_since_in_html_warns_about_an_uneven_comparison(offline, tmp_path):
     assert first.exit_code == 0
     data = json.loads(old.read_text(encoding="utf-8"))
     data["overall_incomplete"] = []  # the earlier run saw everything
-    data["checks"].append({"id": "SUV-OLD-001", "title": "Старая проверка", "status": "ok"})
+    data["checks"].append(
+        {**data["checks"][0], "id": "SUV-OLD-001", "title": "Старая проверка", "status": "ok"}
+    )
     old.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     html = tmp_path / "r.html"
     result = run_cli(tmp_path, case.host, "--since", str(old), "-o", str(html))

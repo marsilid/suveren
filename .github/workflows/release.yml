@@ -5,6 +5,7 @@ name: Release
 # run it, and publishes the wheel and sdist to PyPI (`pip install suveren`) through
 # Trusted Publishing: PyPI trusts this workflow, no token is stored anywhere. A
 # version on PyPI can never be uploaded twice, so the tag must match pyproject.toml.
+# Manual runs (including on a tag) only build and verify; only a tag push publishes.
 # Each release also carries:
 # - suveren-sbom.cdx.json: the CycloneDX SBOM of a clean install (runtime only);
 # - SHA256SUMS.txt: checksums of every file;
@@ -20,63 +21,219 @@ on:
 permissions: {}
 
 jobs:
-  windows-exe:
-    runs-on: windows-latest
+  validate-release:
+    runs-on: ubuntu-latest
     permissions:
       contents: read
-      id-token: write # Sigstore signing of the provenance
-      attestations: write
     env:
       PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
           cache: pip
+          cache-dependency-path: packaging/requirements.txt
       - name: Tag matches the version
         if: startsWith(github.ref, 'refs/tags/')
         run: >-
-          python -c "import sys, tomllib;
-          v = tomllib.load(open('pyproject.toml', 'rb'))['project']['version'];
-          tag = '${{ github.ref_name }}';
-          sys.exit(0 if tag == 'v' + v else f'tag {tag} does not match version {v}')"
+          python -c "import os, sys, tomllib;
+          version = tomllib.load(open('pyproject.toml', 'rb'))['project']['version'];
+          sys.exit(0 if os.environ['GITHUB_REF_NAME'] == 'v' + version
+          else f'release tag must match v{version}')"
+      - name: Install locked runtime and test tooling
+        run: |
+          python -m pip install --require-hashes -r packaging/requirements.txt
+          python -m pip install --require-hashes -r packaging/requirements-build.txt
+          python -m pip install --no-index --no-build-isolation --no-deps -e .
+          python -m pip install "pytest==9.2.0"
+      - name: Offline release tests
+        run: python tools/release_checks.py
+
+  windows-exe:
+    needs: validate-release
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+          cache: pip
       # Every package of the build at the version and hash in the lock: a package
       # swapped on PyPI fails the install instead of landing in Suveren.exe.
       - name: Install
         run: |
-          pip install --require-hashes -r packaging/requirements-release.txt
-          pip install --no-deps --no-build-isolation .
+          python -m pip install --require-hashes -r packaging/requirements-release.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install --no-deps --no-build-isolation .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m playwright --version
-      - name: Build
-        run: >-
-          pyinstaller --noconfirm --onefile --name Suveren --icon packaging/suveren.ico
-          --collect-data suveren --collect-submodules dns --collect-all playwright
-          packaging/suveren_exe.py
-      - name: Smoke test
-        run: |
-          dist\Suveren.exe --version
-          dist\Suveren.exe services
+      - name: Build and verify Windows EXE
+        run: python packaging/build_exe.py --prepared
+      - name: Read the service catalog from the finished EXE
+        run: .\dist\Suveren.exe services
       - name: README links for PyPI
-        run: python tools/pypi_readme.py README.md --ref ${{ github.ref_name }}
+        run: python tools/pypi_readme.py README.md "--ref=$env:GITHUB_REF_NAME"
       - name: Wheel and sdist
         run: python -m build --no-isolation --outdir dist
       - name: SBOM of a clean install
         run: |
           python -m venv sbomenv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           sbomenv\Scripts\python.exe -m pip install --quiet --require-hashes -r packaging/requirements.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           sbomenv\Scripts\python.exe -m pip install --quiet --no-deps (Get-Item dist\*.whl).FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          sbomenv\Scripts\python.exe -m pip check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cyclonedx-py environment --of JSON -o dist/suveren-sbom.cdx.json sbomenv\Scripts\python.exe
-      - name: Checksums
-        # Written as bytes: write_text on Windows turns \n into \r\n, and then
-        # `sha256sum -c SHA256SUMS.txt` on Linux looks for files named "Suveren.exe\r".
-        run: >-
-          python -c "import hashlib, pathlib;
-          files = sorted(p for p in pathlib.Path('dist').iterdir() if p.is_file());
-          pathlib.Path('dist/SHA256SUMS.txt').write_bytes(''.join(
-          f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n' for p in files).encode('ascii'))"
+      - name: Validate release files and write their checksums
+        run: python tools/release_artifacts.py write dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Suveren-windows
+          if-no-files-found: error
+          path: |
+            dist/Suveren.exe
+            dist/suveren-*-py3-none-any.whl
+            dist/suveren-*.tar.gz
+            dist/suveren-sbom.cdx.json
+            dist/SHA256SUMS.txt
+
+  # Fresh hosted machine: no Suveren Python package or build environment installed.
+  # Edge/Chrome is the same sandboxed system browser the distributed EXE would use.
+  verify-windows-runtime:
+    needs: windows-exe
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: packaging/requirements*.txt
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: Suveren-windows
+          path: artifact
+      - name: Print local HTML, full PDF and client PDF with the downloaded EXE
+        shell: pwsh
+        run: |
+          python tools/release_artifacts.py verify artifact
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/windows_smoke.py artifact/Suveren.exe --manifest artifact/SHA256SUMS.txt --output "$env:RUNNER_TEMP/native-print"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Windows-print-fixtures
+          path: ${{ runner.temp }}/native-print
+          if-no-files-found: error
+          retention-days: 1
+      - name: First source-launcher install, then reuse with no Python on PATH
+        shell: pwsh
+        run: |
+          if (Test-Path .venv) { throw 'Expected a fresh checkout without a project venv' }
+          $version = python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])"
+          $first = @(cmd.exe /d /c "Suveren.bat --version")
+          if ($LASTEXITCODE -ne 0 -or $first[-1] -ne "Suveren $version") { throw 'First launch failed' }
+          $env:PATH = "$env:SystemRoot\System32"
+          $env:PIP_NO_INDEX = "1"
+          $again = cmd.exe /d /c "Suveren.bat --version"
+          if ($LASTEXITCODE -ne 0 -or "$again" -ne "Suveren $version") { throw 'Venv reuse failed' }
+
+  verify-python-artifacts:
+    needs: verify-windows-runtime
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: packaging/requirements.txt
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: Suveren-windows
+          path: artifact
+      - name: Verify the downloaded filenames and checksums
+        run: python tools/release_artifacts.py verify artifact
+      - name: Clean installs and CLI entry points
+        run: |
+          for extension in whl tar.gz; do
+            env_dir="verify-${extension}"
+            python -m venv "$env_dir"
+            "$env_dir/bin/python" -m pip install --require-hashes -r packaging/requirements.txt
+            if [ "$extension" = "tar.gz" ]; then
+              "$env_dir/bin/python" -m pip install --require-hashes -r packaging/requirements-build.txt
+            fi
+            "$env_dir/bin/python" -m pip install --no-index --no-build-isolation --no-deps artifact/*."$extension"
+            "$env_dir/bin/python" -m pip check
+            "$env_dir/bin/suveren" --version
+            "$env_dir/bin/suveren" --help > /dev/null
+            "$env_dir/bin/suveren" scan --help > /dev/null
+          done
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: Windows-print-fixtures
+          path: native-print
+      - name: Install browser test prerequisites separately from the artifacts
+        run: |
+          verify-whl/bin/python -m pip install --require-hashes -r packaging/requirements-browser.txt
+          verify-whl/bin/python -m playwright install --with-deps chromium
+          if ! command -v pdftotext >/dev/null; then
+            sudo apt-get update && sudo apt-get install --no-install-recommends -y poppler-utils
+          fi
+      - name: Real offline print from the installed wheel; inspect EXE and wheel PDFs
+        run: |
+          verify-whl/bin/python -I -m suveren.report_selftest wheel-print
+          python tools/verify_report_sample.py native-print wheel-print
+      - name: Offline tests from the source archive
+        run: |
+          env_dir="$PWD/verify-tar.gz"
+          "$env_dir/bin/python" -m pip install "pytest==9.2.0"
+          mkdir unpacked-source
+          tar -xzf artifact/*.tar.gz -C unpacked-source --strip-components=1
+          cd unpacked-source
+          PYTHONPATH="$PWD/src" "$env_dir/bin/python" tools/release_checks.py
+
+  github-release:
+    needs: verify-python-artifacts
+    if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # the release and its files
+      id-token: write # Sigstore signing of the verified artifacts
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: Suveren-windows
+          path: dist
       - name: Sign build provenance
-        if: startsWith(github.ref, 'refs/tags/')
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
@@ -84,31 +241,22 @@ jobs:
             dist/*.whl
             dist/*.tar.gz
             dist/suveren-sbom.cdx.json
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: Suveren-windows
-          path: dist/*
-
-  github-release:
-    needs: windows-exe
-    if: startsWith(github.ref, 'refs/tags/')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write # the release and its files, nothing else
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: Suveren-windows
-          path: dist
       - name: Attach to release
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
-          files: dist/*
+          fail_on_unmatched_files: true
+          files: |
+            dist/Suveren.exe
+            dist/suveren-*-py3-none-any.whl
+            dist/suveren-*.tar.gz
+            dist/suveren-sbom.cdx.json
+            dist/SHA256SUMS.txt
           generate_release_notes: true
 
   pypi:
-    needs: windows-exe
-    if: startsWith(github.ref, 'refs/tags/')
+    # Do not publish a Python release whose GitHub assets or attestation failed.
+    needs: github-release
+    if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     environment:
       name: pypi

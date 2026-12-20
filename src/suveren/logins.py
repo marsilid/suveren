@@ -21,11 +21,11 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urlunsplit
 
 from suveren.checks import GROUP_LAWS, Check, Evidence, Status
-from suveren.page import Page, page_code
-from suveren.utils import registrable_domain
+from suveren.page import Page, active_markup, page_code
+from suveren.utils import join_url, registrable_domain, split_url, url_host
 
 TITLE = "Вход через иностранные сервисы"
 LAW = "149-ФЗ, ст. 8 ч. 10"
@@ -269,7 +269,9 @@ def _short(url: str, limit: int = 70) -> str:
 
 def _own_route(url: str, site: str) -> tuple[str, bool] | None:
     """(provider, foreign) if ``url`` is the site's own route that starts a sign-in."""
-    parts = urlsplit(url)
+    parts = split_url(url)
+    if parts is None:
+        return None
     if parts.hostname and registrable_domain(parts.hostname.lower()) != site:
         return None
     if _DOC_SEGMENT.search(parts.path):
@@ -285,8 +287,9 @@ def find_evidence(
     html: str, page: Page, url: str, where: str, loaded_urls: list[str] | tuple[str, ...] = ()
 ) -> list[LoginEvidence]:
     """Signs of sign-in through foreign and Russian services on one page."""
+    html = active_markup(html)
     code = page_code(html)
-    site = registrable_domain((urlsplit(url).hostname or "").lower())
+    site = registrable_domain(url_host(url))
     requests = "\n".join(loaded_urls)
     found: list[LoginEvidence] = []
 
@@ -315,7 +318,9 @@ def find_evidence(
         target = target.strip()
         if not target or target.startswith(("#", "javascript:", "mailto:", "tel:")):
             continue
-        absolute = urljoin(url, target)
+        absolute = join_url(url, target)
+        if absolute is None:
+            continue
         route = _own_route(absolute, site)
         if route:
             add(route[0], PATH, _short(absolute), route[1])
@@ -337,18 +342,48 @@ def find_evidence(
     return found
 
 
+def unresolved_login(page: Page, html: str, base: str) -> tuple[str | None, bool]:
+    """A direct off-site sign-in link or a JS-only control we did not activate."""
+    own = registrable_domain(url_host(base))
+    interactive = False
+    for link in page.links:
+        if not _LOGIN_TEXT.match(link.text.strip()):
+            continue
+        href = link.href.strip()
+        if not href or href.startswith("#") or href.lower().startswith("javascript:"):
+            interactive = True
+            continue
+        target = split_url(join_url(base, href) or "")
+        if (
+            target
+            and target.scheme in ("https", "http")
+            and target.hostname
+            and registrable_domain(target.hostname) != own
+        ):
+            return target.hostname, interactive
+    if not interactive and not page.forms:
+        interactive = any(
+            _LOGIN_TEXT.match(" ".join(_TAG.sub(" ", m.group(1)).split()))
+            for m in _BUTTON.finditer(active_markup(html))
+        )
+    return None, interactive
+
+
 def find_login_page(page: Page, base: str) -> str | None:
     """URL of the sign-in page on the same site, if the page links to one."""
-    site = registrable_domain((urlsplit(base).hostname or "").lower())
+    site = registrable_domain(url_host(base))
     home = base.split("#", 1)[0].rstrip("/")
     by_href: str | None = None
     for link in page.links:
         href = link.href.strip()
         if not href or href.startswith(("#", "javascript:", "mailto:", "tel:")):
             continue
-        url = urljoin(base, href).split("#", 1)[0]
-        parts = urlsplit(url)
-        if parts.scheme not in ("http", "https") or not parts.hostname:
+        joined = join_url(base, href)
+        if joined is None:
+            continue
+        url = joined.split("#", 1)[0]
+        parts = split_url(url)
+        if parts is None or parts.scheme not in ("http", "https") or not parts.hostname:
             continue
         if registrable_domain(parts.hostname.lower()) != site or url.rstrip("/") == home:
             continue
@@ -368,7 +403,9 @@ _RETURN_PARAM = re.compile(
 
 
 def _without_return(url: str) -> str:
-    parts = urlsplit(url)
+    parts = split_url(url)
+    if parts is None:
+        return url
     query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)]
     kept = [(k, v) for k, v in query if not _RETURN_PARAM.match(k)]
     if len(kept) == len(query):
@@ -521,20 +558,27 @@ def _login_verdict(
             "Откройте страницу входа сами и посмотрите, какие способы входа там есть.",
             law=LAW,
         )
+    if external or shell:
+        reason = (
+            f"Вход ведёт на внешний сервис {external}: способы входа там не проверялись."
+            if external
+            else f"Страница входа {shell} собирается скриптами или открывается "
+            "по действию посетителя: доступные способы входа не установлены."
+        )
+        return Check(
+            GROUP_LAWS,
+            TITLE,
+            Status.UNKNOWN,
+            reason + allowed,
+            "Откройте страницу входа вручную; для динамического содержимого попробуйте --browser.",
+            law=LAW,
+        )
     return Check(
         GROUP_LAWS,
         TITLE,
         Status.OK,
-        f"Входа через Google, Apple и другие иностранные сервисы не найдено (проверено: "
-        f"{where}). "
-        + (
-            f"Вход ведёт на внешний сервис {external}: способы входа там не проверялись, "
-            "посмотрите их сами."
-            if external
-            else f"Страница входа {shell} собирается скриптами: точнее проверит режим --browser."
-            if shell
-            else "Если вход открывается во всплывающем окне, проверьте его вручную."
-        )
+        f"Входа через Google, Apple и другие иностранные сервисы не найдено на проверенных "
+        f"страницах ({where}). Если вход открывается во всплывающем окне, проверьте его вручную."
         + allowed,
         law=LAW,
     )

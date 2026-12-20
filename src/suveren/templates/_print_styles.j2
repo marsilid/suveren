@@ -1,0 +1,117 @@
+  /* The report has a strict script-free CSP. Print selection is native HTML;
+     older browsers keep the full report rather than offering an inert switch. */
+  .client-embedded, .print-choice { display: none; }
+  @supports selector(body:has(#print-client:checked)) {
+    .print-choice { display: block; position: relative; z-index: 7; }
+  }
+  .print-choice > summary { cursor: pointer; color: var(--accent); font-size: 13px; font-weight: 650; padding: 3px 2px; }
+  .print-choice:not([open]) .print-panel { display: none !important; }
+  .print-panel { position: absolute; inset: calc(100% + 6px) 0 auto auto; width: min(292px, calc(100vw - 40px));
+    border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; background: var(--surface); color: var(--text); box-shadow: 0 6px 22px rgb(0 0 0 / .14); }
+  .print-panel fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+  .print-panel legend { font-weight: 700; padding: 0 0 6px; }
+  .print-panel label { display: flex; align-items: baseline; gap: .45em; padding: 3px 0; cursor: pointer; }
+  .print-panel input { accent-color: var(--accent); }
+  .print-panel p { margin: 8px 0 0; color: var(--muted); font-size: 13px; }
+  @media screen and (max-width: 600px) {
+    .print-choice { margin-left: auto; }
+    .print-panel { right: 0; }
+  }
+
+  .client-sheet { max-width: 720px; margin: 0 auto; color: var(--text); overflow-wrap: anywhere; }
+  .client-standalone { border: 1px solid var(--border); border-radius: 14px; background: var(--surface); padding: clamp(16px, 4vw, 36px); }
+  .client-sheet .top { align-items: center; padding-bottom: 12px; border-bottom: 2px solid var(--accent); }
+  .client-sheet .meta { font-size: 13px; }
+  .client-kicker, .client-eyebrow, .client-task-meta { color: var(--accent); font-size: 13px; font-weight: 700; }
+  .client-kicker { margin: 20px 0 4px; }
+  .client-name { font-size: clamp(23px, 5vw, 33px); line-height: 1.15; margin: 0 0 7px; }
+  .client-scope, .client-secondary, .client-end { color: var(--muted); }
+  .client-scope, .client-secondary, .client-metric p, .client-actions p, .client-block p { margin: 0; }
+  .client-metric { display: flex; align-items: flex-start; gap: clamp(16px, 4vw, 36px); margin: 18px 0 6px; }
+  .client-metric > div:first-child { flex: none; }
+  .client-score { color: var(--text); font-weight: 750; line-height: 1.1; font-size: 48px; }
+  .client-score span { font-size: .45em; color: var(--muted); }
+  .client-coverage { border-left: 1px solid var(--border); padding-left: 16px; }
+  .client-coverage p, .client-grade-ref { color: var(--muted); font-size: 13px; }
+  .client-grade-ref { display: inline-block; font-weight: 650; }
+  .client-secondary { font-size: 13px; }
+  .client-block { margin: 18px 0 0; padding-top: 12px; border-top: 1px solid var(--border); }
+  .client-block-title { margin: 0 0 8px; font-size: 18px; }
+  .client-actions { margin: 0; padding-left: 1.5em; }
+  .client-actions li { padding-left: 3px; margin: 0 0 8px; }
+  .client-actions li::marker { color: var(--accent); font-weight: 700; }
+  .client-actions li p { color: var(--muted); font-size: 13px; }
+  .client-block p.accepted-client { margin-top: .5em; }
+  .client-end { margin: 16px 0 0; padding-top: 8px; border-top: 1px solid var(--border); font-size: 13px; }
+  @media screen and (max-width: 440px) { .client-metric { flex-wrap: wrap; } .client-coverage { border: 0; padding: 0; } }
+
+  /* A long notes list has a small closing segment, so its final observations
+     and attribution form one print unit. The two segments look like one card. */
+  .report-ending ul.notes-lead { border-bottom: 0; border-radius: 12px 12px 0 0; padding-bottom: 0; }
+  .report-ending ul.notes-continuation { border-top: 0; border-radius: 0 0 12px 12px; padding-top: 0; }
+
+  @page { size: A4; margin: 12mm 10mm; }
+  @media print {
+    /* Allow long check groups/tables to fragment normally. Keep a heading,
+       section intro and at least the first row together; retain all evidence. */
+    .wrap { max-width: none; padding: 0; }
+    body { font-size: 10pt; line-height: 1.39; }
+    .card { break-inside: auto; box-shadow: none; border-radius: 3px; }
+    .check, .finding, .actions li, .owner-task, .client-actions li, .passed li, .notes li, tr, figure { break-inside: avoid-page; }
+    .task-group { padding: 2.8mm 3.5mm; margin-bottom: 1.8mm; }
+    .owner-task + .owner-task { margin-top: 1.3mm; padding-top: 1.3mm; }
+    .owner-task h4 { font-size: 10.5pt; }
+    .owner-task p { margin: .4mm 0; }
+    .owner-task .task-owner, .task-links { font-size: 9pt; }
+    .task-more { margin-top: 1mm; }
+    .task-more > summary { padding: 1mm 0; break-after: avoid-page; }
+    h2, h3, .muted-note, .check h3, .group, .group td, thead { break-after: avoid-page; }
+    h2 { margin: 5mm 0 1.8mm; font-size: 15pt; }
+    h3 { margin-top: 1.8mm; }
+    p, li { orphans: 2; widows: 2; }
+    /* Paper needs less cell padding than the clickable screen layout. Reclaim
+       the spare space without shrinking type, margins, or the evidence itself. */
+    .table-wrap { overflow: visible; }
+    .table-wrap th, .table-wrap td { padding: 1mm 1.8mm; }
+    .table-wrap tr.group td { padding-block: .7mm; }
+    /* Keep a short service inventory with its notes and credit. Inventories
+       with many rows, and long note lists, can still split across pages. */
+    .report-ending { break-inside: avoid-page; }
+    .report-ending:has(tbody tr:nth-child(12)), .report-ending:has(.notes-lead li:nth-child(3)) { break-inside: auto; }
+    .report-ending .table-wrap { break-after: avoid-page; }
+    .report-ending tbody tr:nth-last-child(-n+3) { break-after: avoid-page; }
+    .report-ending .notes { padding: 1.8mm 3mm 1.8mm 7mm; }
+    .report-ending .notes li + li { margin-top: .8mm; }
+    .report-signoff { break-inside: avoid-page; }
+    .report-ending footer { break-inside: avoid-page; display: inline-block; vertical-align: top; width: 100%; }
+
+    thead { display: table-header-group; }
+    .checks, .table-wrap, .notes, .fines { break-inside: auto; }
+    .notes li:last-child { break-after: avoid-page; }
+    footer { margin-top: 3mm; padding-top: 2mm; break-before: avoid-page; font-size: 8.5pt; }
+    .print-choice, .totop, .filters, .toc, .toc-legend { display: none !important; }
+    .client-standalone, .client-sheet { border: 0; border-radius: 0; max-width: none; padding: 0; margin: 0; }
+    .client-sheet { font-size: 11pt; line-height: 1.45; }
+    .client-sheet .top { padding-bottom: 3.5mm; }
+    .client-sheet .meta, .client-actions li p, .client-coverage p, .client-grade-ref, .client-secondary, .client-task-meta, .client-eyebrow, .client-end { font-size: 10pt; }
+    .client-kicker { font-size: 10.5pt; margin-top: 5mm; }
+    .client-name { font-size: 24pt; margin-bottom: 1.5mm; }
+    .client-metric { margin: 5mm 0 2mm; }
+    .client-score { font-size: 36pt; }
+    .client-block { padding-top: 3mm; margin-top: 5mm; }
+    .client-block-title { font-size: 14pt; margin-bottom: 2.5mm; }
+    .client-actions li { margin-bottom: 3mm; }
+    .client-end { margin-top: 4.5mm; padding-top: 2.5mm; }
+    .client-closing { break-inside: avoid-page; break-before: avoid-page; }
+    /* Long hosts must be identifiable in print. Compact spacing, not clipping:
+       unusual input or printer settings may legitimately need more than one sheet. */
+    .client-dense { font-size: 10.5pt; line-height: 1.27; }
+    .client-dense .top { padding-bottom: 2mm; }
+    .client-dense .client-name { font-size: 17pt; }
+    .client-dense .client-kicker, .client-dense .client-block, .client-dense .client-metric { margin-top: 2.5mm; }
+    .client-dense .client-block, .client-dense .client-end { padding-top: 1.5mm; }
+    .client-dense .client-actions li, .client-dense .client-block-title { margin-bottom: 1.5mm; }
+    .client-dense .client-end { margin-top: 2.5mm; }
+    body:has(#print-client:checked) .wrap > :not(.client-embedded) { display: none !important; }
+    body:has(#print-client:checked) .client-embedded { display: block; }
+  }

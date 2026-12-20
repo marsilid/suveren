@@ -26,6 +26,7 @@ from suveren.checks import SOURCE_WHAT, Check, Status
 from suveren.fines import FineEstimate, rub
 from suveren.history import Changes
 from suveren.models import Report, Severity
+from suveren.report_overview import cutoff_verdict
 from suveren.utils import clean_text, country_name
 
 ACCENT = "#5fb3b3"
@@ -93,8 +94,16 @@ def score_bar(score: int, grade: str, width: int = BAR_WIDTH) -> Text:
 
 def country_bar(report: Report, width: int = COUNTRY_BAR, limit: int = 5) -> Group | Text:
     countries = report.countries
+    unidentified = sum(not d.country for d in report.dependencies)
+    if unidentified:
+        gap = Text(
+            f"Страна владельца не установлена: {unidentified} из {len(report.dependencies)}",
+            style=DIM,
+        )
+    else:
+        gap = None
     if not countries:
-        return Text("страны не определены", style=DIM)
+        return gap if gap else Text("страны не определены", style=DIM)
     colors = iter(COUNTRY_COLORS)
     bar, legend = Text(), Text()
     rest = sum(share for _, share in countries[limit:])
@@ -105,6 +114,8 @@ def country_bar(report: Report, width: int = COUNTRY_BAR, limit: int = 5) -> Gro
     if rest:
         bar.append("━" * max(1, round(width * rest / 100)), style=DIM)
         legend.append(f"другие {rest}%", style=DIM)
+    if gap:
+        return Group(bar, legend, gap)
     return Group(bar, legend)
 
 
@@ -127,7 +138,10 @@ def summary_panel(report: Report) -> Panel:
         (f"{score}", "bold"),
         ("/100", DIM),
         ("     ", ""),
-        (f" {report.grade} ", GRADE_STYLE[report.grade]),
+        (
+            f" {report.grade}{'?' if report.independence_incomplete else ''} ",
+            GRADE_STYLE[report.grade],
+        ),
         ("  Независимость ", "bold"),
         (f"{report.score}", "bold"),
         ("/100", DIM),
@@ -153,10 +167,10 @@ def summary_panel(report: Report) -> Panel:
         extra.append("сценарии атак ", style=DIM)
         extra.append(str(len(attacks)), style="bold")
         extra.append("    ")
-    cut = next((c for c in report.checks if c.id == "SUV-CUT-002"), None)
-    if cut is not None and cut.status in (Status.FAIL, Status.WARN):
+    cutoff = cutoff_verdict(report)
+    if cutoff is not None:
         extra.append("без иностранных сервисов ", style=DIM)
-        extra.append("сломается часть страницы", style="bold")
+        extra.append(cutoff[0], style="bold")
     if extra:
         rows.append(extra)
     return Panel(Group(*rows), box=box.ROUNDED, border_style="grey35", padding=(1, 2))
@@ -173,7 +187,9 @@ def fines_line(fines: FineEstimate) -> Text:
             text.append(f"; ещё {len(fines.listed)} условных, не в сумме", DIM)
         text.append(")", DIM)
     else:
-        text.append(f"Штраф возможен при условиях: {len(fines.listed)}, безусловных штрафов нет")
+        text.append(
+            f"Штраф возможен при условиях: {len(fines.listed)}. Эти оценки не входят в сумму"
+        )
     text.append(". Оценка максимального риска, не юридическое заключение.", DIM)
     return text
 
@@ -194,7 +210,12 @@ def print_scan(console: Console, report: Report, *, details: bool = False) -> No
     findings = report.sorted_findings()
     section(console, "Иностранные зависимости")
     if not findings:
-        console.print(Text("  ✓ не найдены", style=OK))
+        if report.independence_incomplete:
+            console.print(
+                Text("  Не подтверждены по полученным данным; охват неполный.", style=DIM)
+            )
+        else:
+            console.print(Text("  Не выявлены в проверенном объёме.", style=DIM))
     else:
         table = Table(box=None, show_header=False, padding=(0, 1), pad_edge=False)
         table.add_column(no_wrap=True, width=3)
@@ -215,8 +236,9 @@ def print_scan(console: Console, report: Report, *, details: bool = False) -> No
     for group, items in report.check_groups:
         section(console, group, check_counts(items))
         print_checks(console, items)
-        if fines and group.startswith("Персональные"):
-            console.print(Padding(fines_line(fines), (0, 0, 0, 2)))
+    if fines:
+        section(console, "Штрафы по КоАП")
+        console.print(Padding(fines_line(fines), (0, 0, 0, 2)))
 
     if details:
         section(console, "Все найденные сервисы")
@@ -313,24 +335,41 @@ def print_footer(
         console.print(todo)
 
 
-def print_changes(console: Console, changes: Changes) -> None:
+def print_changes(console: Console, changes: Changes, *, show_grades: bool = True) -> None:
     """Services and verdicts that changed since an earlier report (diff, scan --since)."""
+    if changes.identity_uncertain:
+        console.print(
+            "[#e6b450]! Сравнение ограничено: исходная страница не сохранена или скрыта. "
+            "Нельзя подтвердить, что проверяли одну страницу; изменения не оценивались.[/]"
+        )
+        return
     if changes.uneven:
         # drive2.ru "removed" four ad networks on a night its page was not fully seen.
-        old, new = (esc("; ".join(x)) or "полная" for x in changes.incomplete)
+        if any(changes.incomplete):
+            old, new = (esc("; ".join(x)) or "полная" for x in changes.incomplete)
+            why = f"оценка раньше — {old}, сейчас — {new}."
+        else:
+            why = "состав или доступность проверок изменились."
         console.print(
-            f"  [#e6b450]! Сравнение неравноценное: оценка раньше — {old}, сейчас — {new}. "
+            f"  [#e6b450]! Сравнение неравноценное: {why} "
             "Убранное могло быть просто не видно в этот раз.[/]"
         )
+    if show_grades:
+        for line in changes.grade_changes:
+            console.print(Text(f"  • {line}", style="grey50"))
     for category, service, foreign in changes.removed:
         style = "green" if foreign else "yellow"
         console.print(f"  [{style}]− убран   [/] {esc(category)}: {esc(service)}")
     for category, service, foreign in changes.added:
         style = "red" if foreign else "green"
         console.print(f"  [{style}]+ добавлен[/] {esc(category)}: {esc(service)}")
+    for update in changes.updated:
+        console.print(Text(f"  • {update.category}: {update.service} ({update.details})"))
     for c in changes.checks:
-        style = "green" if c.better else "red"
-        mark = "✓" if c.better else "✗"
+        if c.coverage_changed:
+            style, mark = "yellow", "?"
+        else:
+            style, mark = ("green", "✓") if c.better else ("red", "✗")
         console.print(
             f"  [{style}]{mark} {esc(c.title)}[/] [grey50]{esc(c.id)}[/]: "
             f"{esc(c.before)} → {esc(c.after)}"

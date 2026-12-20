@@ -1,23 +1,17 @@
-"""Does the cookie banner work? A browser opens the home page with no cookies and watches
-whether counters (Метрика, Google Analytics, pixels: analytics and ads in the services
-database) get data before the visitor does anything; then it presses the banner's
-"reject" button, as a visitor would, opens the page again and watches once more.
-
-Russian law is milder than the GDPR here: Roskomnadzor holds counters' data to be
-personal data, but many sites get by with a notice. Data sent before any action is
-therefore a warning; data sent after the visitor said no is a finding.
-"""
+"""Observe analytics and ad requests before interaction with a cookie banner."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs
 
 from suveren.checks import GROUP_152, Check, Evidence, Status
 from suveren.models import Category
-from suveren.services import PAGE_SERVICES, scan_page
+from suveren.privacy import redact_reference, redact_text
+from suveren.services import PAGE_SERVICES, request_services
+from suveren.utils import host_matches, split_url
 
-TITLE = "Отказ от cookies: слушаются ли его счётчики"
+TITLE = "Запросы к счётчикам до выбора в cookie-баннере"
 _TRACKING = frozenset({Category.ANALYTICS, Category.ADS})
 _ADS = frozenset(s.name for s in PAGE_SERVICES if s.category is Category.ADS)
 # Consent managers are filed under analytics, but their requests after a refusal are the
@@ -26,18 +20,6 @@ _CONSENT_MANAGERS = frozenset({"OneTrust", "Cookiebot", "Usercentrics", "Didomi"
 # Requests that carry a counter's data: a hit is an image, a beacon, XHR or fetch. Loading
 # the counter's own script is not a hit (the script waits for consent on good sites).
 _NOT_HITS = frozenset({"script", "stylesheet", "font", "document", "manifest"})
-
-# Banner buttons that refuse, as visitors see them. Only these are ever clicked.
-# The whole text must be the refusal: "Отказаться от рассылки" is not a banner button.
-_COOKIES = r"(?: cookies?| файлы cookies?| куки)?"
-REJECT_RE = (
-    r"^(?:(?:отклонить|отказаться|запретить|не принимать|не согласен|не соглашаюсь|reject|"
-    r"decline|deny|refuse)(?: все| всё| all)?" + _COOKIES + "|"
-    r"(?:(?:принять|разрешить|использовать|оставить|сохранить) )?только (?:необходимые|"
-    r"обязательные|технические|функциональные)" + _COOKIES + "|"
-    r"(?:accept |allow |use )?(?:only )?(?:strictly )?(?:necessary|essential|required)"
-    r"(?: cookies)?(?: only)?)$"
-)
 
 
 @dataclass(slots=True)
@@ -56,22 +38,30 @@ class ConsentProbe:
     problem: str | None = None  # why the experiment did not run
     # (status, HTML) of each opening: a bot wall in place of the page is no answer.
     loads: list[tuple[int | None, str]] = field(default_factory=list, repr=False)
+    passive: bool = False  # no control was clicked and refusal was not tested
 
     def to_dict(self) -> dict[str, object]:
         return {
-            "url": self.url,
-            "button": self.button,
-            "problem": self.problem,
-            "before": [r.url for r in self.before],
-            "after": [r.url for r in self.after],
+            "url": redact_reference(self.url, origin_only=True),
+            "button": redact_text(self.button) if self.button is not None else None,
+            "problem": redact_text(self.problem) if self.problem is not None else None,
+            "before": [redact_reference(r.url, origin_only=True) for r in self.before],
+            "after": [redact_reference(r.url, origin_only=True) for r in self.after],
+            "passive": self.passive,
         }
 
 
 def _consent_mode_denied(url: str) -> bool:
     """A Google hit sent with analytics and ads storage denied (Consent Mode, gcs=G100):
     a cookieless ping Google sends by design after a refusal."""
-    gcs = parse_qs(urlsplit(url).query).get("gcs", [""])[0]
-    return len(gcs) == 4 and gcs.startswith("G1") and gcs[2:] == "00"
+    parts = split_url(url)
+    gcs = parse_qs(parts.query).get("gcs", [""])[0] if parts is not None else ""
+    return bool(
+        parts
+        and parts.hostname
+        and host_matches(parts.hostname, "google-analytics.com")
+        and gcs == "G100"
+    )
 
 
 def counter_hits(requests: list[Request], host: str) -> dict[str, list[Request]]:
@@ -81,7 +71,7 @@ def counter_hits(requests: list[Request], host: str) -> dict[str, list[Request]]
     for r in requests:
         if r.kind in _NOT_HITS:
             continue
-        for service, _ in scan_page(r.url, own):
+        for service, _ in request_services(r.url, own):
             if service.category in _TRACKING and service.name not in _CONSENT_MANAGERS:
                 found.setdefault(service.name, []).append(r)
                 break
@@ -99,13 +89,35 @@ def _names(hits: dict[str, list[Request]], *, when: bool = False) -> str:
 
 
 def _evidence(hits: dict[str, list[Request]], label: str) -> list[Evidence]:
-    return [Evidence("request", f"{label}: {name}", rs[0].url[:300]) for name, rs in hits.items()]
+    return [
+        Evidence("request", f"{label}: {name}", redact_reference(rs[0].url, origin_only=True))
+        for name, rs in hits.items()
+    ]
 
 
 def consent_check(probe: ConsentProbe, host: str) -> Check:
     if probe.problem:
         return Check(GROUP_152, TITLE, Status.UNKNOWN, f"Не проверено: {probe.problem}.")
     before = counter_hits(probe.before, host)
+    if probe.passive:
+        note = " Сценарий после отказа не проверялся: браузер не нажимает кнопки."
+        if before:
+            return Check(
+                GROUP_152,
+                TITLE,
+                Status.WARN,
+                "До действия посетителя замечены запросы к счётчикам и рекламным сервисам: "
+                f"{_names(before, when=True)}.{note}",
+                "Проверьте вручную, запускаются ли счётчики только после вашего выбора в баннере.",
+                law="152-ФЗ, ст. 9",
+                evidence=_evidence(before, "до действия"),
+            )
+        details = (
+            "До действия посетителя запросов к известным счётчикам не замечено."
+            if probe.before
+            else "При загрузке браузер не записал запросов."
+        )
+        return Check(GROUP_152, TITLE, Status.UNKNOWN, details + note, law="152-ФЗ, ст. 9")
     after_all = counter_hits(probe.after, host)
     pings = {n: rs for n, rs in after_all.items() if all(_consent_mode_denied(r.url) for r in rs)}
     after = {n: rs for n, rs in after_all.items() if n not in pings and n not in _ADS}
@@ -195,4 +207,11 @@ def consent_check(probe: ConsentProbe, host: str) -> Check:
         )
     else:
         details = "Браузер не записал ни одного запроса страницы, проверять нечего."
-    return Check(GROUP_152, TITLE, Status.OK, details, law=law, evidence=evidence)
+    return Check(
+        GROUP_152,
+        TITLE,
+        Status.OK if probe.button or probe.before else Status.UNKNOWN,
+        details,
+        law=law,
+        evidence=evidence,
+    )
