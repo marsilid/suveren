@@ -36,6 +36,13 @@ def policy(status=Status.FAIL):
     )
 
 
+def test_idn_ignore_rule_matches_normalized_host():
+    (entry,) = parse("SUV-PD-001 пример.рф 2027-01-31 user Проверено вручную")
+    assert entry.covers("xn--e1afmkfd.xn--p1ai")
+    assert entry.covers("www.пример.рф")
+    assert not entry.covers("пример.ру")
+
+
 def test_parse_reads_every_field():
     first, second = parse(FILE)
     assert (first.check_id, first.site, first.until, first.author) == (
@@ -53,6 +60,7 @@ def test_parse_reads_every_field():
     [
         ("SUV-PD-001 example.ru 2027-01-31 ivanov", "пять полей"),  # no reason
         ("SUV-PD-001 example.ru 31.01.2027 ivanov причина", "ГГГГ-ММ-ДД"),
+        ("SUV-PD-001 example.ru 20270131 ivanov причина", "ГГГГ-ММ-ДД"),
         ("SUV-PD-999 example.ru 2027-01-31 ivanov причина", "нет, см. suveren checks"),
         ("mail example.ru 2027-01-31 ivanov причина", "не похоже на ID"),
         ("SUV-PD-001 https://example.ru/ 2027-01-31 ivanov причина", "доменом"),
@@ -132,6 +140,17 @@ def test_an_exception_no_longer_needed_is_named():
 def test_not_checked_is_never_accepted():
     check = policy(Status.UNKNOWN)
     apply([check], parse(FILE), "example.ru", TODAY)
+    assert check.accepted is None
+
+
+def test_only_currently_authorized_exceptions_apply():
+    check = policy()
+    apply([check], parse(FILE), "example.ru", TODAY)
+    assert check.accepted is not None
+    assert apply([check], parse(FILE), "example.ru", date(2027, 2, 1))
+    assert check.accepted is None
+    check.accepted = {"author": "plugin", "until": "2027-01-31", "reason": "not locally approved"}
+    assert apply([check], [], "example.ru", TODAY) == []
     assert check.accepted is None
 
 

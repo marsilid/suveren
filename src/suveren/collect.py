@@ -21,11 +21,12 @@ import httpx
 
 from suveren import __version__, geoip, trace
 from suveren.consent import ConsentProbe
-from suveren.crawl import FetchedPage, get_once_more
+from suveren.crawl import FetchedPage, get_once_more, same_page_site
 from suveren.dnsutil import DnsLookupError, DnsResolver, ResolverMode, create_resolver
 from suveren.errors import TIMEOUTS, ModuleError, TargetNotFoundError, describe
 from suveren.net import (
     ACCEPT_ENCODING,
+    BODY_LIMIT_REACHED,
     PACKED_HEADER,
     bound_body,
     guarded_transport,
@@ -35,8 +36,9 @@ from suveren.net import (
     packed_reason,
     proxy_note,
 )
-from suveren.page import parse_page
-from suveren.utils import registrable_domain
+from suveren.page import active_markup, parse_page
+from suveren.privacy import redact_reference
+from suveren.utils import registrable_domain, split_url
 
 USER_AGENT = (
     f"Mozilla/5.0 (compatible; Suveren/{__version__}; +https://github.com/marsilid/suveren)"
@@ -114,6 +116,7 @@ class Facts:
     # The page the user named ("/suveren/" of marsilid.github.io/suveren/), opened
     # instead of the root: on a shared host the root is someone else's site.
     start_path: str = "/"
+    start_scheme: str | None = None  # explicitly requested; None = HTTPS-first discovery
     # Extra hosts the page loaded at runtime (filled by the --browser mode).
     loaded_urls: list[str] = field(default_factory=list)
     # Who started each script request on the home page (--browser): script URL ->
@@ -127,6 +130,11 @@ class Facts:
     consent: ConsentProbe | None = None
     # Internal pages fetched besides the home page (contacts, order forms, ...).
     extra_pages: list[FetchedPage] = field(default_factory=list)
+    # No URLs in these coverage counters, including when a link left the measured site.
+    inner_attempted: int = 0
+    inner_skipped: dict[str, int] = field(default_factory=dict)
+    # All observed resource initiators on the home page; never exported.
+    resource_loaders: dict[str, set[str]] = field(default_factory=dict)
     # Pages opened in the browser for later checks (the privacy policy), keyed by URL.
     prefetched: dict[str, FetchedPage] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
@@ -140,10 +148,51 @@ class Facts:
     geo_problem: str = ""
 
     @property
+    def external_landing(self) -> str | None:
+        """A different address answered instead of the requested page."""
+        if not self.final_url:
+            return None
+        parts = split_url(self.final_url)
+        # Bare targets may use HTTPS-first fallback; a named HTTPS address may not
+        # silently become HTTP. Match the same scope as the inner page collector.
+        scheme = self.start_scheme or (parts.scheme if parts else "https")
+        source = f"{scheme}://{self.host}{self.start_path}"
+        if same_page_site(source, self.final_url):
+            return None
+        target = (
+            redact_reference(self.final_url, origin_only=True) if parts and parts.hostname else ""
+        )
+        return target or "некорректный конечный адрес"
+
+    def drop_external_page(self) -> None:
+        """Keep the redirect destination for the reader, but none of its content/cookies."""
+        if foreign := self.external_landing:
+            self.home_error = (
+                f"переход за пределы проверяемого адреса ({foreign}); его страница не учитывалась"
+            )
+            self.http_problem = self.home_error
+            self.html = ""
+            self.headers.clear()
+            self.set_cookies.clear()
+            self.browser_headers.clear()
+            self.loaded_urls.clear()
+            self.initiators.clear()
+            self.resource_loaders.clear()
+            self.extra_pages.clear()
+            self.prefetched.clear()
+            self.consent = None
+
+    @property
     def page_problem(self) -> str | None:
         """Why the home page can't be analysed, or None if it can."""
-        if not self.html:
+        if foreign := self.external_landing:
+            return (
+                f"переход за пределы проверяемого адреса ({foreign}); его страница не учитывалась"
+            )
+        if not self.html.strip():
             return self._no_page()
+        if self.page_status is not None and self.page_status >= 400:
+            return _status_problem(self.page_status)
         return page_problem(self.page_status, self.html, rendered=self.rendered)
 
     def _no_page(self) -> str:
@@ -159,9 +208,16 @@ class Facts:
         """Why the site's own page was not seen at all: nothing came back, or a bot wall
         or an error page stood in for it. A thin page built by scripts is seen: its
         scripts are in the code. After --browser the status and HTML are the browser's."""
-        if not self.html:
+        if foreign := self.external_landing:
+            return (
+                f"переход за пределы проверяемого адреса ({foreign}); его страница не учитывалась"
+            )
+        if not self.html.strip():
             return self._no_page()
-        return bot_wall(self.page_status, self.html)
+        wall = bot_wall(self.page_status, self.html)
+        if not wall and not self.loaded_urls and _empty_document(self.html):
+            return "страница не содержит текста или элементов"
+        return wall
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -181,6 +237,11 @@ class Facts:
             "page_unseen": self.page_unseen,
             "dns_unanswered": list(self.dns_unanswered),
             "extra_pages": [p.url for p in self.extra_pages],
+            "inner_page_coverage": {
+                "attempted": max(self.inner_attempted, len(self.extra_pages)),
+                "readable": len(self.extra_pages),
+                "skipped": dict(self.inner_skipped),
+            },
         }
 
 
@@ -216,14 +277,35 @@ def _status_problem(status: int) -> str:
     return f"сайт ответил кодом {status} вместо страницы"
 
 
+# Content-free DOM wrappers can be returned with 200 or manufactured by Chromium
+# around an empty response. A small page with a form or a resource is not empty.
+_DOCUMENT_ELEMENT = re.compile(
+    r"<(?:script|img|picture|svg|video|audio|canvas|iframe|object|form|input|a)\b", re.I
+)
+
+
+def _empty_document(html: str) -> bool:
+    html = active_markup(html)
+    return not _DOCUMENT_ELEMENT.search(html) and not parse_page(html).text
+
+
 def page_problem(status: int | None, html: str, *, rendered: bool = False) -> str | None:
     """Detect anti-bot pages and empty JavaScript shells that can't be analysed."""
+    if not html.strip():
+        return _status_problem(status) if status is not None and status >= 400 else "пустой ответ"
+    html = active_markup(html)
     page = parse_page(html)
+    if not page.text and not _DOCUMENT_ELEMENT.search(html):
+        return "страница не содержит текста или элементов"
     # Stub pages are short; they may still carry a phone number or a few links.
     short = len(page.text) < 1500
     # A small page with no scripts at all is simply small, not built by scripts.
     scripted = "<script" in html.lower()
-    thin = len(page.links) < 10 and len(page.text) < 600 and (scripted or rendered)
+    thin = (
+        len(page.links) < 10
+        and len(page.text) < 600
+        and (scripted or (rendered and not page.text and not page.forms))
+    )
     challenge = short and _challenge(html, page.text)
     # A browser may pass a challenge that first answered 403/503: judge the content then.
     if status is not None and status >= 400 and (thin or challenge or not rendered):
@@ -245,6 +327,7 @@ def bot_wall(status: int | None, html: str) -> str | None:
     """
     if status is not None and status >= 400:
         return _status_problem(status)
+    html = active_markup(html)
     text = parse_page(html).text
     if len(text) < 1500 and _challenge(html, text):
         return "сайт показал страницу защиты от ботов"
@@ -344,6 +427,7 @@ class Collector:
         self._net_cache: dict[str, NetInfo] = {}
         self._insecure: httpx.AsyncClient | None = None
         self.https_unanswered: str | None = None
+        self.start_scheme: str | None = None
         self.start_path = "/"
         # The bare name did not open and www. did: (bare host, why it did not open).
         self.www_fallback: tuple[str, str] | None = None
@@ -351,6 +435,8 @@ class Collector:
         self.tls_intercepted = ""
         # The home page came packed in an encoding we cannot unpack ("br"): no HTML.
         self.packed = ""
+        self.html_limited = False
+        self.web_dns_gap = ""
         # Set-Cookie lines of the redirect hops before the home page (bare name to www.).
         self.hop_cookies: list[str] = []
 
@@ -433,17 +519,33 @@ class Collector:
         return await self._hosts(parse_mx(await self._apex(domain, "MX"))[:MAX_HOSTS])
 
     async def web(self, host: str) -> list[NetInfo]:
-        """The site's servers by IPv4 and IPv6: a site in Russia by A and abroad by AAAA
-        sends every visitor with IPv6, and their form data, abroad (PD-007)."""
-        ips = await self._apex(host, "A")
-        if not ips and not host.startswith("www."):
-            host = f"www.{host}"
+        """Address records seen for the target, with unanswered queries kept distinct."""
+        self.web_dns_gap = ""
+        gaps: list[str] = []
+        try:
             ips = await self._apex(host, "A")
+        except DnsLookupError:
+            ips = []
+            gaps.append("DNS не ответил на запрос A исходного имени.")
         try:
             ips6 = await self.resolver.resolve(host, "AAAA")
         except DnsLookupError:
-            ips6 = []  # IPv6 only adds to the answer; IPv4 already gave one
+            ips6 = []
+            gaps.append("DNS не ответил на запрос AAAA исходного имени.")
+        if not (ips or ips6) and not host.startswith("www."):
+            # Use the existing third query for IPv4 of the fallback, not an additional
+            # query for another IPv6 name. A fallback is not fully covered.
+            try:
+                ips = await self._apex(f"www.{host}", "A")
+            except DnsLookupError:
+                gaps.append("DNS не ответил на запрос A запасного имени www.")
+            gaps.append("IPv6 запасного имени www не проверен.")
         unique = sorted(set(ips))[:MAX_HOSTS] + sorted(set(ips6))[:MAX_HOSTS]
+        if len(set(ips)) > MAX_HOSTS or len(set(ips6)) > MAX_HOSTS:
+            gaps.append("Проверена только часть IP-адресов.")
+        self.web_dns_gap = (
+            ("IP-адреса сайта проверены не полностью: " + " ".join(gaps)) if gaps else ""
+        )
         return list(await asyncio.gather(*(self.net_info(ip) for ip in unique)))
 
     async def homepage(self, host: str) -> tuple[str, int, str, httpx.Headers]:
@@ -452,7 +554,7 @@ class Collector:
         try:
             return await self._homepage(host)
         except ModuleError as exc:
-            if host.startswith("www.") or offline():
+            if self.start_scheme is not None or host.startswith("www.") or offline():
                 raise
             # A dead site has no www. either: a DNS question first, not a second round
             # of timeouts for each of them in a batch.
@@ -470,8 +572,18 @@ class Collector:
         root, before falling back to plain HTTP."""
         last_error: Exception | None = None
         path = self.start_path
-        attempts = ((self.client, f"https://{host}{path}"), (None, f"https://{host}{path}"))
-        for client, url in (*attempts, (self.client, f"http://{host}{path}")):
+        attempts: tuple[tuple[httpx.AsyncClient | None, str], ...]
+        if self.start_scheme is not None:
+            # A named URL is an explicit origin. Do not silently downgrade, substitute
+            # www, or relax certificate verification to make that URL appear to work.
+            attempts = ((self.client, f"{self.start_scheme}://{host}{path}"),)
+        else:
+            attempts = (
+                (self.client, f"https://{host}{path}"),
+                (None, f"https://{host}{path}"),
+                (self.client, f"http://{host}{path}"),
+            )
+        for client, url in attempts:
             if client is None:
                 if not _is_tls_error(last_error):
                     continue
@@ -488,7 +600,11 @@ class Collector:
             if PACKED_HEADER in resp.headers:
                 self.packed = resp.headers[PACKED_HEADER]
             self.hop_cookies = [v for r in resp.history for v in r.headers.get_list("set-cookie")]
-            return str(resp.url), resp.status_code, resp.text[:MAX_HTML_CHARS], resp.headers
+            html = resp.text
+            self.html_limited = bool(resp.extensions.get(BODY_LIMIT_REACHED)) or (
+                len(html) > MAX_HTML_CHARS
+            )
+            return str(resp.url), resp.status_code, html[:MAX_HTML_CHARS], resp.headers
         if last_error is not None:
             note_unreachable(last_error)
         raise ModuleError(
@@ -771,10 +887,15 @@ DNS_SECTIONS = {
 
 
 async def collect(
-    host: str, *, timeout: float = 10.0, dns_mode: ResolverMode = "auto", start_path: str = "/"
+    host: str,
+    *,
+    timeout: float = 10.0,
+    dns_mode: ResolverMode = "auto",
+    start_path: str = "/",
+    start_scheme: str | None = None,
 ) -> Facts:
     domain = registrable_domain(host)
-    facts = Facts(host=host, domain=domain, start_path=start_path or "/")
+    facts = Facts(host=host, domain=domain, start_path=start_path or "/", start_scheme=start_scheme)
     if facts.start_path != "/":
         facts.notes.append(
             f"Проверена страница {host}{facts.start_path}, а не главная сайта. DNS, почта, "
@@ -795,6 +916,7 @@ async def collect(
 
         c = Collector(resolver, client, timeout)
         c.start_path = facts.start_path
+        c.start_scheme = facts.start_scheme
         tasks = {
             "ns": c.ns(domain),
             "mx": c.mx(domain),
@@ -813,8 +935,10 @@ async def collect(
             "tls": "SSL-сертификат",
             "geo": "базу расположения серверов",
         }
-        results: list[Any] = await asyncio.gather(*tasks.values(), return_exceptions=True)
-        await c.aclose()
+        try:
+            results: list[Any] = await asyncio.gather(*tasks.values(), return_exceptions=True)
+        finally:
+            await c.aclose()
 
     for key, value in zip(tasks, results, strict=True):
         if isinstance(value, BaseException):
@@ -834,6 +958,9 @@ async def collect(
             facts.mx = value
         elif key == "web":
             facts.web = value
+            if c.web_dns_gap:
+                facts.dns_unanswered.append("web")
+                facts.notes.append(c.web_dns_gap)
         elif key == "homepage":
             facts.final_url, facts.page_status, facts.html, headers = value
             facts.headers = {k.lower(): v for k, v in headers.items()}
@@ -843,6 +970,23 @@ async def collect(
             if c.packed:
                 # The headers are the site's own; only the page's content is unseen.
                 facts.html, facts.home_error = "", packed_reason(c.packed)
+            elif c.html_limited or facts.page_status == 206:
+                facts.html = ""
+                facts.home_error = (
+                    "получен неполный ответ или достигнут лимит размера; "
+                    "содержимое страницы не проверено"
+                )
+            elif (
+                facts.page_status is None
+                or facts.page_status < 200
+                or 300 <= facts.page_status < 400
+            ):
+                facts.html = ""
+                facts.home_error = f"вместо полной страницы получен HTTP {facts.page_status}"
+            elif "html" not in headers.get("content-type", "html").lower():
+                facts.html = ""
+                facts.home_error = "ответ не содержит HTML-страницу"
+            facts.drop_external_page()
             if c.www_fallback:
                 bare, why = c.www_fallback
                 facts.notes.append(

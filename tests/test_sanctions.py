@@ -34,7 +34,7 @@ def test_ofac_parser():
     assert set(entries) == {"17018", "34796", "40001", "50001"}  # vessel skipped
     sber = entries["17018"]
     assert sber.kind == "entity"
-    assert sber.ids == ["1027700132195", "7707083893"]
+    assert sber.ids == []  # number type without issuer is not a Russian ID
     assert "SBERBANK ROSSII" in sber.names
     assert entries["34796"].names[0] == "Herman Oskarovich BUBLIKOV"
     assert entries["34796"].kind == "person"
@@ -43,7 +43,7 @@ def test_ofac_parser():
 def test_eu_parser_groups_rows():
     entries = {e.ref: e for e in parse_eu_csv(FIXTURES / "eu_sample.csv")}
     assert entries["EU.8537.32"].names == ["Sberbank", "Сбербанк"]
-    assert entries["EU.8537.32"].ids == ["1027700132195"]
+    assert entries["EU.8537.32"].ids == []  # no ID type and issuer in the sample
     assert entries["EU.7889.11"].kind == "person"
     assert entries["EU.9999.1"].ids == []  # bad checksum is ignored
 
@@ -52,7 +52,7 @@ def test_uk_parser_skips_preamble_and_reads_cyrillic():
     entries = {e.ref: e for e in parse_uk_csv(FIXTURES / "uk_sample.csv")}
     sber = entries["RUS0256"]
     assert "ПАО Сбербанк" in sber.names
-    assert set(sber.ids) == {"7707083893", "1027700132195"}
+    assert not sber.ids  # generic column and narrative text do not prove an identifier
     assert entries["RUS1057"].names[0] == "Herman Oskarovich BUBLIKOV"
 
 
@@ -96,8 +96,7 @@ def test_brand():
 
 def test_screen_by_id_finds_all_lists(index):
     hits = screen_company(index, ["7707083893"], ["ПАО СБЕРБАНК"])
-    assert {h.entry.source for h in hits} == {"us", "uk"}
-    assert all(h.how == "id" for h in hits)
+    assert hits and all(h.how == "name" for h in hits)
 
 
 def test_screen_by_name(index):
@@ -176,7 +175,7 @@ def test_a_list_that_parses_to_nothing_is_not_counted(tmp_path, monkeypatch):
     assert sum("ни одной записи" in n for n in index.notes) == len(sanctions.PARSERS) - 1
     # Only the list that was screened is named as a source, with the day of its copy.
     assert list(index.copies) == ["us"] and index.copies["us"].startswith(
-        "США (OFAC SDN), выгрузка от "
+        "США (OFAC SDN), копия получена "
     )
 
 
@@ -234,3 +233,41 @@ def test_ofac_lists_outside_sdn_share_the_sdn_format():
 
     entries = list(parse_ofac_cons_xml(Path(__file__).parent / "fixtures" / "sdn_sample.xml"))
     assert entries and all(e.source == "us-cons" for e in entries)
+
+
+def test_publication_not_download_or_individual_designation_date(tmp_path):
+    from datetime import date
+
+    from suveren.sanctions import _source_date
+
+    assert _source_date("us", FIXTURES / "sdn_sample.xml") == date(2026, 10, 1)
+    assert _source_date("eu", FIXTURES / "eu_sample.csv") == date(2026, 10, 1)
+    assert _source_date("uk", FIXTURES / "uk_sample.csv") == date(2026, 10, 2)
+    assert _source_date("un", FIXTURES / "un_sample.xml") == date(2026, 10, 30)
+    plain = tmp_path / "plain.xml"
+    plain.write_text(
+        "<sdnList><sdnEntry><Publish_Date>01/01/2020</Publish_Date></sdnEntry></sdnList>"
+    )
+    assert _source_date("us", plain) is None
+
+
+def test_redownloading_an_old_publication_does_not_make_it_current(tmp_path, monkeypatch):
+    import asyncio
+
+    import suveren.sanctions as s
+
+    monkeypatch.setenv("SUVEREN_CACHE", str(tmp_path))
+    path = tmp_path / "sdn.xml"
+    path.write_text((FIXTURES / "sdn_sample.xml").read_text().replace("10/01/2026", "01/01/2001"))
+
+    async def fetch(*args, **kwargs):
+        return path, None
+
+    monkeypatch.setattr(s, "SOURCES", [s.SOURCES[0]])
+    monkeypatch.setattr(s, "fetch_cached", fetch)
+    index = asyncio.run(s.load_index(None))
+    assert index.stale["us"] > 14
+    assert (
+        "копия получена" in index.copies["us"]
+        and "публикации источника: 01.01.2001" in index.copies["us"]
+    )

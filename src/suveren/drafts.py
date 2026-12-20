@@ -1,10 +1,9 @@
 """Draft documents from what a scan found: a privacy policy and a consent form.
 
 A draft, never a finished document: it fills in what Suveren saw (the site, the
-services that receive visitors' data and their countries, cookies and analytics,
-where the server is) and leaves the rest as [ЗАПОЛНИТЕ: …]. Every draft starts and
-ends with a warning to have it checked by a lawyer. The structure follows the
-recommendations of Роскомнадзор on the contents of a policy (152-ФЗ, ст. 18.1).
+signs of services, their catalogue countries and hosting dependencies) and leaves the
+rest as [ЗАПОЛНИТЕ: …]. Every draft starts and ends with a warning to seek legal review.
+The structure follows the recommendations of Роскомнадзор (152-ФЗ, ст. 18.1).
 """
 
 from __future__ import annotations
@@ -22,7 +21,7 @@ WARNING = (
 FILL = "[ЗАПОЛНИТЕ: {}]"
 KINDS = ("policy", "consent")
 
-# Categories of dependencies whose services receive visitors' data.
+# Categories worth asking the owner about; a dependency is not proof of a transfer.
 DATA_CATEGORIES = frozenset(
     {"analytics", "ads", "captcha", "chat", "fonts", "js_cdn", "maps", "video", "social", "cdn",
      "payments", "auth"}
@@ -46,6 +45,35 @@ def _country(d: dict[str, Any]) -> str:
     return country_name(code) if code else "страна не определена"
 
 
+def _observation_notes(report: dict[str, Any]) -> list[str]:
+    facts = report.get("facts")
+    rows = facts.get("dataflow") if isinstance(facts, dict) else None
+    if not isinstance(rows, list):
+        return []
+    by_service: dict[str, set[bool]] = {}
+    for row in rows:
+        observations = row.get("observations") if isinstance(row, dict) else None
+        if not isinstance(observations, list):
+            continue
+        for obs in observations:
+            if (
+                isinstance(obs, dict)
+                and isinstance(name := obs.get("name"), str)
+                and name
+                and isinstance(requested := obs.get("requested"), bool)
+            ):
+                by_service.setdefault(name, set()).add(requested)
+    notes = []
+    for name, states in sorted(by_service.items()):
+        kinds = []
+        if False in states:
+            kinds.append("признак в коде")
+        if True in states:
+            kinds.append("наблюдалось начало запроса браузера")
+        notes.append(f"- {name}: {', '.join(kinds)}.")
+    return notes
+
+
 def policy(report: dict[str, Any], today: date | None = None) -> str:
     site = report.get("target", FILL.format("адрес сайта"))
     services = _services(report)
@@ -54,7 +82,7 @@ def policy(report: dict[str, Any], today: date | None = None) -> str:
     where = (
         ", ".join(f"{h.get('service')} ({_country(h)})" for h in hosting)
         if hosting
-        else FILL.format("где находится сервер с базой данных")
+        else "не определён"
     )
     lines = [
         f"# Политика в отношении обработки персональных данных (черновик для {site})",
@@ -81,7 +109,9 @@ def policy(report: dict[str, Any], today: date | None = None) -> str:
         "",
         f"- {FILL.format('кто: посетители, клиенты; какие данные: имя, телефон, почта…')}",
         "",
-        "## 5. Сервисы, которые получают данные посетителей",
+        "## 5. Подключения и возможные получатели",
+        "",
+        "Сведения о сервисах из отчёта. Страна из каталога не подтверждает передачу данных.",
         "",
     ]
     if services:
@@ -90,34 +120,47 @@ def policy(report: dict[str, Any], today: date | None = None) -> str:
             for s in services
         ]
     else:
-        lines.append("Сторонних сервисов, получающих данные посетителей, Suveren не увидел.")
-    lines += ["", "## 6. Трансграничная передача", ""]
+        lines.append("В этом отчёте нет сведений о сторонних сервисах.")
+    if observations := _observation_notes(report):
+        lines += [
+            "",
+            "Наблюдения в проверенном запуске; они не устанавливают доставку или состав данных:",
+            "",
+            *observations,
+        ]
+    lines += [
+        "",
+        FILL.format("укажите фактических получателей, данные и цели передачи"),
+        "",
+        "## 6. Трансграничная передача",
+        "",
+    ]
     if foreign:
         countries = sorted({_country(s) for s in foreign})
         lines.append(
-            "Данные посетителей (IP-адрес, cookies, сведения о браузере) передаются в: "
-            + ", ".join(countries)
-            + f". {FILL.format('уведомление РКН о трансграничной передаче, ст. 12 152-ФЗ')}"
+            "Страны из каталога обнаруженных сервисов: " + ", ".join(countries) + ". "
+            "Это не устанавливает страну получателя и не доказывает трансграничную передачу."
         )
-    else:
-        lines.append("Иностранных сервисов, получающих данные, Suveren не увидел.")
     lines += [
+        FILL.format(
+            "подтвердите, есть ли трансграничная передача; если да, укажите страны, "
+            "получателей, состав данных и сведения об уведомлении, если оно требуется"
+        ),
         "",
         "## 7. Хранение и локализация",
         "",
-        f"Сервер сайта: {where}. Запись и хранение данных граждан РФ — в базах на территории "
-        "России (ст. 18 ч. 5 152-ФЗ). " + FILL.format("сроки хранения и порядок уничтожения"),
+        f"Хостинг по данным отчёта: {where}. Место базы данных внешней проверкой не установлено.",
+        FILL.format(
+            "где фактически расположены базы и резервные копии; "
+            "сроки хранения и порядок уничтожения"
+        ),
         "",
         "## 8. Файлы cookie",
         "",
-        "Сайт использует файлы cookie"
-        + (
-            " и сервисы аналитики: "
-            + ", ".join(str(s.get("service")) for s in services if s.get("category") == "analytics")
-            if any(s.get("category") == "analytics" for s in services)
-            else ""
-        )
-        + ". Посетитель может отключить cookie в настройках браузера.",
+        FILL.format(
+            "проверьте, устанавливаются ли cookie; если да, укажите их назначение, "
+            "срок действия и способы управления ими"
+        ),
         "",
         "## 9. Права субъекта и порядок запросов",
         "",
@@ -153,11 +196,16 @@ def consent(report: dict[str, Any], today: date | None = None) -> str:
     if foreign:
         lines += [
             "",
-            "Я согласен на передачу данных (IP-адрес, cookies) сервисам в странах: "
+            "Справка для редактора: страны сервисов по каталогу — "
             + ", ".join(foreign)
-            + ".",
+            + ". Само подключение не подтверждает передачу данных.",
         ]
     lines += [
+        "",
+        FILL.format(
+            "проверьте, передаются ли данные третьим лицам и за рубеж; "
+            "включите только подтверждённых получателей, страны, цели и перечень данных"
+        ),
         "",
         f"Согласие действует {FILL.format('срок')} и может быть отозвано письмом на "
         f"{FILL.format('адрес')}.",

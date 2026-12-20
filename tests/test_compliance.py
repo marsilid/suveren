@@ -98,10 +98,10 @@ def test_foreign_hosting_with_forms_fails_localisation():
     hetzner = Dependency(Category.HOSTING, "Hetzner", "DE", "IP", severity=Severity.HIGH)
     html = '<form><input type="tel" name="phone"> согласие на обработку персональных данных</form>'
     checks = run(html, deps=[hetzner])
-    assert status(checks, "Хранение данных в России") is Status.FAIL
-    # ст. 18 ч. 5 excepts the cases of ст. 6 ч. 1 п. 2, 3, 4, 8: the advice cited it without.
-    advice = next(c for c in checks if c.title == "Хранение данных в России").recommendation
-    assert "ст. 6 ч. 1 п. 2, 3, 4, 8" in advice and "СМИ" in advice
+    check = next(c for c in checks if c.id == "SUV-PD-007")
+    assert check.status is Status.UNKNOWN
+    assert "по владельцу сети определить нельзя" in check.details
+    assert "перенесите" not in check.recommendation.lower()
 
 
 def test_http_site_fails_encryption():
@@ -111,7 +111,9 @@ def test_http_site_fails_encryption():
     # No form to send in the clear: a warning, and no false "data from forms" sentence.
     checks = run("<p>x</p>", final_url="http://example.ru/")
     check = next(c for c in checks if c.title == "Защищённое соединение")
-    assert check.status is Status.WARN and "форм на проверенных страницах нет" in check.details
+    assert (
+        check.status is Status.WARN and "форм с персональными данными не найдено" in check.details
+    )
 
 
 def test_policy_content_missing_sections():
@@ -157,16 +159,15 @@ def test_storage_abroad_needs_more_than_the_geolocation_database():
 
     [disputed] = [c for c in run(form, [hosting("Yandex Cloud", "RU", "IL")]) if c.title == title]
     assert disputed.status is Status.WARN
-    assert "Источники расходятся" in disputed.details and "Израиль" in disputed.details
-    assert "Уточните у хостинга" in disputed.details
-    # Both sources abroad: still the finding it was.
+    assert "Геолокация видимых адресов" in disputed.details and "Израиль" in disputed.details
+    assert "хранения базы" in disputed.recommendation
+    # Even two pieces of address evidence do not confirm the database location.
     [sure] = [c for c in run(form, [hosting("Hetzner", "DE", "DE")]) if c.title == title]
-    assert sure.status is Status.FAIL and sure.details.startswith("Сайт размещён за рубежом")
-    # One server sure abroad among disputed ones: the sure one decides.
+    assert sure.status is Status.WARN and "Хранение базы" in sure.details
     both = [hosting("Yandex Cloud", "RU", "IL"), hosting("Hetzner", "DE", "DE")]
     [mixed] = [c for c in run(form, both) if c.title == title]
-    assert mixed.status is Status.FAIL
-    assert "Hetzner (Германия)" in mixed.details and "Израиль" not in mixed.details
+    assert mixed.status is Status.WARN
+    assert "Hetzner (Германия)" in mixed.details and "Израиль" in mixed.details
 
 
 def test_operator_name_spaces_from_the_register_are_collapsed():
@@ -267,6 +268,10 @@ def test_policy_found_on_a_documents_page():
     def handler(request):
         if request.url.path == "/ru/rules":
             return httpx.Response(200, html=hub + "<p>текст</p>" * 100)
+        if request.url.path == "/files/personal-data.pdf":
+            return httpx.Response(
+                200, content=b"%PDF-1.7\n", headers={"Content-Type": "application/pdf"}
+            )
         return httpx.Response(404)
 
     async def go():
@@ -352,11 +357,8 @@ def test_a_policy_404_is_asked_twice_before_it_counts():
 
 
 def test_storage_advice_says_the_condition_when_it_is_not_sure():
-    from suveren.compliance import _storage_advice
-
-    sure = _storage_advice(sure=True, forms=True)
-    assert sure.startswith("Перенесите сайт и базу данных")
-    no_forms = _storage_advice(sure=False, forms=False)
-    assert no_forms.startswith("Форм сбора данных на проверенных страницах нет")
-    doubt = _storage_advice(sure=False, forms=True)
-    assert doubt.startswith("Уточните у хостинга")
+    for place, expected in ((None, Status.UNKNOWN), ("RU", Status.UNKNOWN), ("DE", Status.WARN)):
+        dep = Dependency(Category.HOSTING, "Host", "RU", "IP", located=place)
+        check = next(c for c in run("<p>сайт</p>", [dep]) if c.id == "SUV-PD-007")
+        assert check.status is expected
+        assert "Хранение базы" in check.details and "перенесите" not in check.recommendation.lower()

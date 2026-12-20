@@ -253,6 +253,12 @@ def estimate(checks: list[Check]) -> FineEstimate:
     return FineEstimate(tuple(items))
 
 
+def assessed(checks: list[Check]) -> bool:
+    """At least one check covered by the fine model had an interpretable result."""
+    rule_ids = {check_id for check_id, _ in RULES}
+    return any(c.id in rule_ids and c.status is not Status.UNKNOWN for c in checks)
+
+
 def rub(amount: int) -> str:
     """1500000 -> "1,5 млн ₽", 60000 -> "60 тыс. ₽"."""
     if amount >= 1_000_000:

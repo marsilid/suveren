@@ -83,11 +83,16 @@ def _safe(parts: Any) -> str:
 _CURRENT: list[Proxy] = []
 
 
+def set_current(config: Proxy | None) -> None:
+    """Use a previously parsed configuration (also used by a plugin worker)."""
+    _CURRENT[:] = [config] if config is not None else []
+
+
 def set_proxy(url: str | None) -> Proxy | None:
     """Use ``url`` for every connection of this run; None: connect directly."""
-    _CURRENT.clear()
+    set_current(None)
     if url:
-        _CURRENT.append(parse_proxy(url))
+        set_current(parse_proxy(url))
     return current()
 
 

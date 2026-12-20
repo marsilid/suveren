@@ -24,7 +24,8 @@ from importlib.resources import files
 from typing import Any
 
 from suveren.models import Category, Severity
-from suveren.utils import host_matches
+from suveren.page import page_code
+from suveren.utils import host_matches, registrable_domain, split_url
 
 
 @dataclass(frozen=True)
@@ -193,3 +194,63 @@ def _first_foreign_match(service: Service, text: str, own: str) -> str | None:
             if not own or own not in matched:
                 return matched
     return None
+
+
+def request_services(url: str, own_domain: str | None = None) -> list[tuple[Service, str]]:
+    """Catalogue matches anchored to the network destination, not URL parameters.
+
+    A path can refine a host (e.g. vk.com/rtrg), but a path, userinfo, query or
+    fragment cannot establish the host. A match must consume its complete DNS suffix.
+    """
+    parts = split_url(url)
+    if parts is None or parts.scheme.lower() not in ("https", "http") or not parts.hostname:
+        return []
+    host = parts.hostname.lower().rstrip(".")
+    if own_domain and registrable_domain(host) == registrable_domain(own_domain):
+        return []
+    target = host + (parts.path.lower() or "/")
+    found: list[tuple[Service, str]] = []
+    for svc in _WITH_PAGE_PATTERNS:
+        for rx in svc._page_re:
+            # Search only starting positions in the host, including patterns that
+            # start with a literal dot. This excludes local CMS paths and JS markers.
+            m = rx.search(target)
+            if not m or not m.start() < len(host) <= m.end():
+                continue
+            if m.start() and host[m.start()] != "." and host[m.start() - 1] != ".":
+                continue
+            if "." not in host[m.start() :]:
+                continue
+            found.append((svc, host))
+            break
+    return found
+
+
+# Strip URL query and fragment payloads from static signatures as well. A relative
+# proxy address may contain a naked hostname or even a complete URL in its query.
+_URL_TAIL = re.compile(r"""[?#][^\s"'<>)]*""")
+_ABSOLUTE = re.compile(r"""(?:https?:)?//[^\s"'<>)]*""", re.I)
+
+
+def page_services(
+    html: str, requested_urls: list[str], own_domain: str | None = None
+) -> list[tuple[Service, str]]:
+    """Keep code signatures as hints; classify request addresses by destination only."""
+    found: dict[str, tuple[Service, str]] = {}
+
+    def add_url(url: str) -> None:
+        for svc, matched in request_services(url, own_domain):
+            found.setdefault(svc.name, (svc, matched))
+
+    def literal(match: re.Match[str]) -> str:
+        value = match.group()
+        add_url("https:" + value if value.startswith("//") else value)
+        return " "
+
+    code = _URL_TAIL.sub("", page_code(html, links=False))
+    rest = _ABSOLUTE.sub(literal, code)
+    for svc, matched in scan_page(rest, own_domain):
+        found.setdefault(svc.name, (svc, matched))
+    for url in dict.fromkeys(requested_urls):
+        add_url(url)
+    return list(found.values())

@@ -218,7 +218,8 @@ class FakeSession:
     async def __aexit__(self, *exc):
         return None
 
-    async def fill_forms(self, url, values):
+    async def fill_forms(self, url, values, *, authorized_host):
+        assert authorized_host == "www.shop.ru"
         if url not in self.pages:
             raise formleaks.ModuleError(f"браузер не открыл {url}")
         return self.pages[url]
@@ -226,7 +227,7 @@ class FakeSession:
 
 def test_run_sorts_own_from_third_parties_and_classifies(monkeypatch):
     home = FormProbe(
-        "https://shop.ru/",
+        "https://www.shop.ru/",
         "https://www.shop.ru/",
         list(ALL),
         [
@@ -234,14 +235,20 @@ def test_run_sorts_own_from_third_parties_and_classifies(monkeypatch):
             Sent("https://www.shop.ru/api/draft", "POST", C.name.encode()),
         ],
     )
-    FakeSession.pages = {"https://shop.ru/": home}
+    FakeSession.pages = {"https://www.shop.ru/": home}
     monkeypatch.setattr("suveren.render.BrowserSession", FakeSession)
     check, r, facts = asyncio.run(
-        run_form_leaks(["https://shop.ru/", "https://shop.ru/gone"], "shop.ru", None, canaries=C)
+        run_form_leaks(
+            ["https://www.shop.ru/", "https://www.shop.ru/gone"],
+            "www.shop.ru",
+            None,
+            canaries=C,
+            authorized_host="www.shop.ru",
+        )
     )
     assert check.status is Status.WARN
     assert [x.host for x in r.leaks] == ["mc.yandex.ru"] and [x.kind for x in r.own] == ["name"]
-    assert r.errors == ["браузер не открыл https://shop.ru/gone"]
+    assert r.errors == ["браузер не открыл https://www.shop.ru/gone"]
     assert facts["leaks"][0]["service"] == "Яндекс Метрика"
     assert facts["leaks"][0]["foreign"] is False
     assert facts["values"]["email"] == C.email and facts["pages"][0]["fields"][3]["typed"]
@@ -251,7 +258,9 @@ def test_scan_stage_never_takes_the_scan_down(monkeypatch):
     facts = Facts(host="shop.ru", domain="shop.ru")
     report = Report("shop.ru")
     # No page: not checked, without opening a browser.
-    check = asyncio.run(scan._form_leaks(None, facts, report, "shop.ru", "auto", 5.0))
+    check = asyncio.run(
+        scan._form_leaks(None, facts, report, "shop.ru", "auto", 5.0, authorized_host="shop.ru")
+    )
     assert check.status is Status.UNKNOWN and check.id == "SUV-PD-012"
 
     facts.html = '<a href="/login">Войти</a>'
@@ -262,13 +271,16 @@ def test_scan_stage_never_takes_the_scan_down(monkeypatch):
     async def fake_resolver(mode, timeout, client):
         return None, None
 
-    async def fake_run(urls, site, collector, *, timeout, phone):
+    async def fake_run(urls, site, collector, *, timeout, phone, authorized_host):
+        assert authorized_host == "shop.ru"
         seen["urls"], seen["phone"] = urls, phone
         return leak_check(result(leak("email", "k.clarity.ms"))), None, {"leaks": [1]}
 
     monkeypatch.setattr(scan, "create_resolver", fake_resolver)
     monkeypatch.setattr(scan, "run_form_leaks", fake_run)
-    check = asyncio.run(scan._form_leaks(None, facts, report, "shop.ru", "auto", 5.0))
+    check = asyncio.run(
+        scan._form_leaks(None, facts, report, "shop.ru", "auto", 5.0, authorized_host="shop.ru")
+    )
     assert check.status is Status.FAIL and report.facts["form_leaks"] == {"leaks": [1]}
     assert seen["urls"] == ["https://shop.ru/", "https://shop.ru/login", "https://shop.ru/c"]
 
@@ -278,11 +290,17 @@ def test_scan_stage_never_takes_the_scan_down(monkeypatch):
     # Behind a bot wall over plain HTTP: the browser still tries, with the owner's number.
     facts.page_status = 401
     assert facts.page_problem
-    asyncio.run(scan._form_leaks(None, facts, report, "shop.ru", "auto", 5.0, "9991234567"))
+    asyncio.run(
+        scan._form_leaks(
+            None, facts, report, "shop.ru", "auto", 5.0, "9991234567", authorized_host="shop.ru"
+        )
+    )
     assert seen["phone"] == "9991234567"
 
     monkeypatch.setattr(scan, "run_form_leaks", broken)
-    check = asyncio.run(scan._form_leaks(None, facts, report, "shop.ru", "auto", 5.0))
+    check = asyncio.run(
+        scan._form_leaks(None, facts, report, "shop.ru", "auto", 5.0, authorized_host="shop.ru")
+    )
     assert check.status is Status.UNKNOWN and "ошибка браузера" in check.details
 
 
@@ -320,7 +338,7 @@ def test_owner_phone():
         with pytest.raises(ValueError, match="--form-phone"):
             own_phone(bad)
     c = Canaries.new("9991234567")
-    assert c.phone == "9991234567" and c.shown()["phone"] == "999*****67"
+    assert c.phone == "9991234567" and c.shown()["phone"] == "[скрыто]"
     assert Canaries.new().shown()["phone"].startswith("100")
 
 

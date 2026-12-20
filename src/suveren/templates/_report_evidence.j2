@@ -1,0 +1,35 @@
+{# All inputs are exported report data. No external images, links to data URIs or scripts. #}
+{% macro title(c) -%}
+  {{- {'SUV-PD-010': 'Сторонние подключения страницы', 'SUV-CUT-002': 'Как изменилась страница при отключении сервисов'}.get(c.id, c.title) -}}
+{%- endmacro %}
+
+{% macro source_link(c) -%}
+  {% set url = c.link | web_url %}{% if url %}{% if url | hidden_source_path %} <span>{{ source_label(c, url) }} (точный адрес скрыт)</span>{% else %} <a href="{{ url }}" target="_blank" rel="noopener">{{ source_label(c, url) }}</a>{% endif %}{% endif %}
+{%- endmacro %}
+
+{% macro value(text) -%}
+  {% set compact = text | network_evidence %}
+  {% if compact %}{% set records, nets, count = compact %}
+  <details class="ip-records"><summary>{{ count }} {{ count | plural('адрес', 'адреса', 'адресов') }}{% if nets %} · {{ nets | join(', ') }}{% endif %}</summary>
+    <ul>{% for item in records %}<li><code>{{ item }}</code></li>{% endfor %}</ul>
+  </details>
+  {% else %}<code>{{ text }}</code>{% endif %}
+{%- endmacro %}
+
+{% macro flow_observation(c) -%}
+  {% set requests = c.evidence | selectattr('kind', 'equalto', 'request') | selectattr('value') | list %}
+  {% set refs = c.evidence | selectattr('kind', 'equalto', 'url') | selectattr('value') | list %}
+  {% if requests %}<b>Наблюдение:</b> браузер начал {{ 'запрос к' if requests | length == 1 else 'запросы к' }} {% for e in requests[:3] %}<code>{{ e.value }}</code>{% if not loop.last %}, {% endif %}{% endfor %}{% if requests | length > 3 %} и другим адресам из списка{% endif %}.
+  {% elif refs %}<b>Наблюдение:</b> на просмотренных страницах найдены ссылки на сторонние ресурсы. Для этих ссылок в доказательствах нет записи о начале запроса.
+  {% else %}<b>Наблюдение:</b> найдены признаки подключения сторонних сервисов.{% endif %}
+  По этим записям нельзя узнать, дошёл ли запрос до сервера и отправлялись ли cookies. Источники и страны указаны в таблице ниже.
+{%- endmacro %}
+
+{% macro shot(key, caption, src) -%}
+  <figure class="evidence-shot">
+    <figcaption id="caption-{{ key }}">{{ caption }}</figcaption>
+    <input type="checkbox" class="shot-zoom" id="zoom-{{ key }}" aria-controls="frame-{{ key }}">
+    <label class="shot-zoom-label" for="zoom-{{ key }}">Показать в исходном размере<span class="shot-sr">: {{ caption }}</span></label>
+    <div class="shot-frame" id="frame-{{ key }}" tabindex="0" role="region" aria-labelledby="caption-{{ key }}"><img src="{{ src }}" alt="Снимок страницы: {{ caption | lower }}"></div>
+  </figure>
+{%- endmacro %}

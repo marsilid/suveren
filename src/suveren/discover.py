@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import re
-from urllib.parse import urljoin, urlsplit
 
 import httpx
 
+from suveren.crawl import MAX_HTML_CHARS, same_page_site
 from suveren.inn import drop_third_party, find_inns
+from suveren.net import BODY_LIMIT_REACHED, PACKED_HEADER
 from suveren.page import Page, parse_page
-from suveren.utils import registrable_domain
+from suveren.utils import join_url, split_url, url_host
 
 _CONTACT_TEXT = re.compile(
     r"реквизит|контакт|о компании|о нас|юридическ|правов|requisites|contacts?|about", re.IGNORECASE
@@ -26,22 +27,26 @@ MAX_EXTRA_PAGES = 3
 
 def contact_links(page: Page, base: str) -> list[str]:
     """Same-site links that usually carry company details, best first."""
-    site = registrable_domain(urlsplit(base).hostname or "")
     scored: dict[str, int] = {}
     for link in page.links:
         href = link.href.strip()
         if not href or href.startswith(("#", "javascript:", "mailto:", "tel:")):
             continue
-        url = urljoin(base, href).split("#", 1)[0]
-        host = urlsplit(url).hostname or ""
-        if registrable_domain(host) != site or url.rstrip("/") == base.rstrip("/"):
+        joined = join_url(base, href)
+        if joined is None:
+            continue
+        url = joined.split("#", 1)[0]
+        parts = split_url(url)
+        if parts is None:
+            continue
+        if not same_page_site(base, url) or url.rstrip("/") == base.rstrip("/"):
             continue
         score = 0
         if "реквизит" in link.text.lower() or "rekvizit" in href or "requisites" in href:
             score += 3
         if _CONTACT_TEXT.search(link.text):
             score += 2
-        if is_requisites_path(urlsplit(url).path):
+        if is_requisites_path(parts.path):
             score += 1
         if score:
             scored[url] = max(score, scored.get(url, 0))
@@ -62,7 +67,7 @@ async def discover_inns(
     # opens with the publisher's ИНН and lists ООО «ВК» twice, for two of its counters.
     # So the documents go by order, the page by how often an ИНН recurs (its footer).
     # ИНН of a service whose widget is on the page (VK's in its block) is not the owner's.
-    own = {urlsplit(base).hostname or ""}
+    own = {url_host(base)}
     inns = list(dict.fromkeys(find_inns(extra_text, first=True) + find_inns(html)))
     inns = drop_third_party(inns, own)
     if inns:
@@ -70,11 +75,18 @@ async def discover_inns(
     for url in contact_links(parse_page(html), base)[:MAX_EXTRA_PAGES]:
         try:
             resp = await client.get(url)
-        except httpx.HTTPError:
+        except (httpx.HTTPError, httpx.InvalidURL):
             continue
-        if resp.status_code != 200:
+        if (
+            resp.status_code != 200
+            or not same_page_site(base, str(resp.url))
+            or resp.extensions.get(BODY_LIMIT_REACHED)
+            or PACKED_HEADER in resp.headers
+            or "html" not in resp.headers.get("content-type", "html").lower()
+            or len(resp.text) > MAX_HTML_CHARS
+        ):
             continue
-        inns = drop_third_party(find_inns(resp.text[:3_000_000]), own)
+        inns = drop_third_party(find_inns(parse_page(resp.text).text), own)
         if inns:
             return inns, str(resp.url)
     return [], None

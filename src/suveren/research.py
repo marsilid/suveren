@@ -29,9 +29,10 @@ from pathlib import Path
 from typing import Any
 
 from suveren.catalog import CATALOG
-from suveren.errors import SuverenError
-from suveren.models import Report
-from suveren.utils import normalize_domain
+from suveren.errors import SuverenError, describe
+from suveren.history import load_report
+from suveren.models import Category, Report
+from suveren.utils import list_value, parse_target
 
 PROBLEM = {"warn", "fail"}
 # Some catalog titles are patterns for the per-site title ("...от имени @.+").
@@ -43,6 +44,7 @@ TITLES = {s.id: s.title.replace("@.+", "домена") for s in CATALOG}
 # whenever the pages were read.
 ONLY_WHEN_FOUND = ("SUV-ATK-", "SUV-LAW-003", "SUV-LAW-004", "SUV-WEB-003", "SUV-WEB-016")
 PAGES_READ = "SUV-WEB-002"
+_DEP_BY_ID = {category.rule_id: category for category in Category}
 ScanFn = Callable[[str], Awaitable[Report]]
 
 
@@ -55,15 +57,15 @@ class Site:
 def read_sites(text: str) -> tuple[list[Site], list[str]]:
     """Sites and their types; lines that are not a site come back as skipped."""
     sites, skipped, seen = [], [], set()
-    for raw in text.splitlines():
-        line = raw.split("#", 1)[0].strip()
+    for number, raw in enumerate(text.splitlines(), 1):
+        line = list_value(raw)
         if not line:
             continue
         parts = [p.strip() for p in re.split(r"[,;\t]", line, maxsplit=1)]
         try:
-            domain = normalize_domain(parts[0])
-        except SuverenError:
-            skipped.append(line)
+            domain = parse_target(parts[0], domain_only=True).host
+        except SuverenError as exc:
+            skipped.append(f"строка {number}: {exc}")
             continue
         if domain not in seen:
             seen.add(domain)
@@ -77,10 +79,13 @@ def _raw_path(out: Path, domain: str) -> Path:
 
 def _done(out: Path, domain: str) -> bool:
     try:
-        data = json.loads(_raw_path(out, domain).read_text("utf-8"))
-    except (OSError, ValueError):
+        data = load_report(_raw_path(out, domain))
+    except SuverenError:
         return False
-    return isinstance(data, dict) and "checks" in data
+    return data["target"] == domain and data.get("requested_page") == {
+        "scheme": "auto",
+        "path": "/",
+    }
 
 
 async def run_research(
@@ -96,11 +101,14 @@ async def run_research(
         async with semaphore:
             try:
                 report = await scan(site.domain)
-            except SuverenError as exc:
-                failures.append((site.domain, str(exc)))
+            except Exception as exc:  # one site's unexpected failure must not stop the run
+                failures.append((site.domain, describe(exc)))
                 return False
             path = _raw_path(out, site.domain)
             tmp = path.with_suffix(".part")
+            if report.requested_path is None:
+                # The research scanner is called with this domain only.
+                report.requested_path = "/"
             data = report.to_dict()
             tmp.write_text(json.dumps(data, ensure_ascii=False, default=str), "utf-8")
             tmp.replace(path)  # a half-written report never counts as done
@@ -119,6 +127,7 @@ class Row:
     title: str
     sites: list[str] = field(default_factory=list)  # with the finding
     checked: int = 0  # sites where it could be seen at all
+    unchecked: int = 0
     by_label: dict[str, tuple[int, int]] = field(default_factory=dict)  # label -> (with, of)
 
     @property
@@ -147,9 +156,52 @@ def _findings(report: dict[str, Any]) -> tuple[dict[str, str], set[str]]:
     return has, seen
 
 
-def _looked_at(key: str, per_site: dict[str, tuple[dict[str, str], set[str]]]) -> list[str]:
+def _dependency_checked(report: dict[str, Any], category: Category) -> bool:
+    facts = report.get("facts")
+    if not isinstance(facts, dict):
+        return False
+    deps = [d for d in report.get("dependencies", ()) if d.get("category") == category.value]
+    if any(not d.get("country") for d in deps):
+        return False
+    dns_layer = {
+        Category.DNS: "ns",
+        Category.MAIL: "mx",
+        Category.CDN: "web",
+        Category.HOSTING: "web",
+    }.get(category)
+    if dns_layer:
+        if not isinstance(facts.get(dns_layer), list):
+            return False
+        if dns_layer in (facts.get("dns_unanswered") or ()):
+            return False
+        # A CDN or an unknown network may hide the origin.
+        return category is not Category.HOSTING or bool(deps)
+    if category in (Category.ZONE, Category.REGISTRAR, Category.TLS):
+        return bool(deps)
+    if not facts.get("final_url") or facts.get("page_problem") or facts.get("page_unseen"):
+        return False
+    if facts.get("page_status") not in range(200, 300):
+        return False
+    coverage = facts.get("inner_page_coverage")
+    if isinstance(coverage, dict) and coverage.get("attempted") != coverage.get("readable"):
+        return False
+    scope = facts.get("scan_scope")
+    return not (isinstance(scope, dict) and scope.get("browser") and not facts.get("rendered"))
+
+
+def _looked_at(
+    key: str,
+    per_site: dict[str, tuple[dict[str, str], set[str]]],
+    reports: dict[str, dict[str, Any]],
+) -> list[str]:
     """The sites where ``key`` could have been found."""
-    if key.startswith(("SUV-DEP-", "SUV-ATK-")):
+    if category := _DEP_BY_ID.get(key):
+        return [
+            d
+            for d, (has, _) in per_site.items()
+            if key in has or _dependency_checked(reports[d], category)
+        ]
+    if key.startswith("SUV-ATK-"):
         return list(per_site)  # looked for on every site
     if key.startswith(ONLY_WHEN_FOUND):
         return [d for d, (has, seen) in per_site.items() if PAGES_READ in seen or key in has]
@@ -172,8 +224,9 @@ def aggregate(reports: dict[str, dict[str, Any]], labels: dict[str, str]) -> lis
     for row in rows.values():
         if row.title == row.key:
             row.title = TITLES.get(row.key, row.key)
-        looked_at = _looked_at(row.key, per_site)
+        looked_at = _looked_at(row.key, per_site, reports)
         row.checked = len(looked_at)
+        row.unchecked = len(reports) - row.checked
         for label in total_by_label:
             looked = [d for d in looked_at if labels.get(d) == label]
             row.by_label[label] = (sum(1 for d in looked if d in row.sites), len(looked))
@@ -185,12 +238,12 @@ def summary_csv(rows: list[Row], labels: list[str]) -> str:
     out = io.StringIO()
     writer = csv.writer(out)
     writer.writerow(
-        ["Находка", "Название", "Сайтов с находкой", "Проверено сайтов", "Доля, %"]
+        ["Находка", "Название", "Сайтов с находкой", "Проверено сайтов", "Доля, %", "Не проверено"]
         + [f"{label}, %" for label in labels]
     )
     for r in rows:
         writer.writerow(
-            [r.key, r.title, len(r.sites), r.checked, f"{100 * r.share:.1f}"]
+            [r.key, r.title, len(r.sites), r.checked, f"{100 * r.share:.1f}", r.unchecked]
             + [
                 f"{100 * w / of:.1f}" if of else ""
                 for w, of in (r.by_label.get(lb, (0, 0)) for lb in labels)
@@ -234,7 +287,8 @@ def summary_html(rows: list[Row], total: int, labels: list[str], *, show_domains
     for r in rows:
         cells = (
             f"<td>{esc(r.title)}<br><small>{esc(r.key)}</small></td>"
-            f"<td class=n>{len(r.sites)} из {r.checked}</td>"
+            f"<td class=n>{len(r.sites)} из {r.checked}"
+            f"{f'<br><small>не проверено: {r.unchecked}</small>' if r.unchecked else ''}</td>"
             f"<td>{_bar(r.share)} {100 * r.share:.0f}%</td>"
         )
         for lb in labels:
@@ -251,11 +305,14 @@ def load_raw(out: Path) -> dict[str, dict[str, Any]]:
     reports = {}
     for path in sorted((out / "raw").glob("*.json")):
         try:
-            data = json.loads(path.read_text("utf-8"))
-        except (OSError, ValueError):
+            data = load_report(path)
+        except SuverenError:
             continue
-        if isinstance(data, dict) and "checks" in data:
-            reports[str(data.get("target") or path.stem)] = data
+        if data.get("target") == path.stem and data.get("requested_page") == {
+            "scheme": "auto",
+            "path": "/",
+        }:
+            reports[path.stem] = data
     return reports
 
 
@@ -263,6 +320,8 @@ def write_summary(out: Path, sites: list[Site], *, show_domains: bool) -> tuple[
     labels = {s.domain: s.label for s in sites if s.label}
     wanted = {s.domain for s in sites}
     reports = {d: r for d, r in load_raw(out).items() if d in wanted}
+    if not reports:
+        raise SuverenError("Нет проверенных сайтов: сводка не сформирована.")
     rows = aggregate(reports, labels)
     label_names = sorted(set(labels.values()))
     csv_path, html_path = out / "summary.csv", out / "summary.html"

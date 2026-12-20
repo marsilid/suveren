@@ -111,22 +111,29 @@ def mismatches(
 ) -> str:
     """Every label the report disagrees with, false alarms first, as markdown: the list a
     person reads to tell Suveren's mistakes from their own."""
-    alarms, missed = [], []
+    alarms, missed, unverified = [], [], []
     for label in labels:
         got = reports.get(label.site, {}).get(label.check)
-        if got is None or (label.expected in PROBLEM) == (got in PROBLEM):
+        if label.expected == "unknown":
             continue
         title, said = details.get((label.site, label.check), ("", ""))
         item = (
             f"- **{label.site}**, {label.check} {title}: разметка {label.expected}, "
-            f"Suveren {got}.\n  > {said or 'текста нет'}"
+            f"Suveren {got if got in STATUSES else 'нет результата'}.\n  > {said or 'текста нет'}"
         )
+        if got not in STATUSES or got == "unknown":
+            unverified.append(item)
+            continue
+        if (label.expected in PROBLEM) == (got in PROBLEM):
+            continue
         (missed if label.expected in PROBLEM else alarms).append(item)
     parts = []
     if alarms:
         parts += ["## Ложные тревоги", "", *alarms, ""]
     if missed:
         parts += ["## Пропущенные проблемы", "", *missed, ""]
+    if unverified:
+        parts += ["## Известный эталон, но нет уверенного результата Suveren", "", *unverified, ""]
     return "\n".join(parts) if parts else "Расхождений нет.\n"
 
 
@@ -168,7 +175,13 @@ class Row:
     fp: int = 0
     tn: int = 0
     missing: int = 0  # labelled, but the report has no such check (or no report)
+    undecided: int = 0  # labelled, and the report explicitly says unknown
+    unknown_reference: int = 0  # cannot judge correctness against this label
     misses: list[str] = field(default_factory=list)
+
+    @property
+    def judged(self) -> int:
+        return self.tp + self.fn + self.fp + self.tn
 
 
 def compare(labels: list[Label], reports: dict[str, dict[str, str]]) -> dict[str, Row]:
@@ -176,8 +189,14 @@ def compare(labels: list[Label], reports: dict[str, dict[str, str]]) -> dict[str
     for label in labels:
         row = rows[label.check]
         got = reports.get(label.site, {}).get(label.check)
-        if got is None:
+        if label.expected == "unknown":
+            row.unknown_reference += 1
+            continue
+        if got not in STATUSES:
             row.missing += 1
+            continue
+        if got == "unknown":
+            row.undecided += 1
             continue
         want_problem, got_problem = label.expected in PROBLEM, got in PROBLEM
         if want_problem and got_problem:
@@ -203,12 +222,15 @@ def _pct(hits: int, total: int) -> str:
 def markdown(rows: dict[str, Row]) -> str:
     lines = [
         "| Проверка | Нашла | Пропустила | Ложных тревог | Верно «в порядке» | Нет в отчёте "
-        "| Полнота (95% ДИ) | Точность (95% ДИ) |",
-        "|---|---|---|---|---|---|---|---|",
+        "| Без вердикта | Неизвестный эталон | Охват известного эталона | "
+        "Полнота среди вердиктов (95% ДИ) | Точность среди вердиктов (95% ДИ) |",
+        "|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for cid, r in rows.items():
         lines.append(
             f"| {cid} | {r.tp} | {r.fn} | {r.fp} | {r.tn} | {r.missing} "
+            f"| {r.undecided} | {r.unknown_reference} "
+            f"| {r.judged}/{r.judged + r.missing + r.undecided} "
             f"| {_pct(r.tp, r.tp + r.fn)} | {_pct(r.tp, r.tp + r.fp)} |"
         )
     return "\n".join(lines)
@@ -240,7 +262,12 @@ def main(argv: list[str]) -> int:
         return 0
     for cid, r in rows.items():
         recall, precision = _pct(r.tp, r.tp + r.fn), _pct(r.tp, r.tp + r.fp)
-        print(f"{cid:13} полнота {recall:18} точность {precision:18} нет в отчёте {r.missing}")
+        print(
+            f"{cid:13} полнота {recall:18} точность {precision:18} "
+            f"(среди вердиктов); охват {r.judged}/{r.judged + r.missing + r.undecided}; "
+            f"нет в отчёте {r.missing}, неизвестно {r.undecided}, "
+            f"неизвестный эталон {r.unknown_reference}"
+        )
         for miss in r.misses:
             print(f"    {miss}")
     return 0

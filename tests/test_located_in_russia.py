@@ -1,7 +1,4 @@
-"""A server in Russia on a network registered abroad is not called foreign (borisdenis).
-
-His own mail server stands in Russia, but its network was registered to another country
-(Team Cymru), and the report advised moving mail to Yandex 360 or a server in Russia."""
+"""Network jurisdiction and endpoint geolocation are separate inputs to a report."""
 
 from suveren.analyze import find_dependencies
 from suveren.collect import Facts, HostInfo, NetInfo, locate
@@ -40,10 +37,10 @@ def test_servers_in_russia_on_a_foreign_registered_network_are_not_foreign():
     deps, _ = find_dependencies(facts)
     for category in (Category.MAIL, Category.DNS, Category.HOSTING):
         dep = _by(deps, category)
-        assert dep.foreign is False and dep.severity is None, category
-        assert "записана на Нидерланды" in dep.note and "стоит в России" in dep.note
-        assert "DB-IP" in dep.note
-        assert dep.country_text == "Россия"
+        assert dep.foreign is True and dep.severity is not None, category
+        assert dep.country == "NL" and dep.located == "RU" and dep.stored_abroad is False
+        assert "Нидерланды" in dep.note and "Россия" in dep.note
+        assert dep.to_dict()["located_by"].startswith("DB-IP")
 
 
 def test_a_server_abroad_stays_foreign():

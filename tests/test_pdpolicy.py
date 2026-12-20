@@ -107,7 +107,8 @@ def test_form_with_two_checkboxes_is_not_bundled():
     )
     assert bundled_in_form(parse_page(html).forms[0]) is None
     check = find(run(html), CONSENT_TITLE)
-    assert check.status is Status.OK
+    assert check.status is Status.UNKNOWN
+    assert "не проверялись" in check.details
     assert check.link == "https://example.ru/soglasie"
 
 
@@ -214,7 +215,12 @@ def test_policy_link_and_bundled_consent_on_the_sign_in_page():
         if request.url.path == "/sign":
             return httpx.Response(200, html=sign)
         if request.url.path == "/help/personal_data":
-            return httpx.Response(200, html="<p>" + text("full.txt") + "</p>")
+            return httpx.Response(
+                200,
+                html="<p>Настоящая политика применяется к сайту example.ru.</p><p>"
+                + text("full.txt")
+                + "</p>",
+            )
         return httpx.Response(404)
 
     async def go():
@@ -272,7 +278,10 @@ def test_policy_against_what_the_site_does():
     check = policy_reality(text, ["Google Analytics"], ["Google Analytics"], ["Google Analytics"])
     assert check.id == "SUV-PD-011" and check.status is Status.WARN
     assert "«Оператор не передает персональные данные третьим лицам»" in check.details
-    assert "трансграничная" in check.details.lower() and "cookies ставят" in check.details
+    assert (
+        "трансграничная" in check.details.lower()
+        and "установка cookies не проверялась" in check.details
+    )
     # Nothing on the site that contradicts it.
     assert policy_reality(text, [], [], []).status is Status.OK
 

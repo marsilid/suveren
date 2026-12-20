@@ -13,22 +13,26 @@ import asyncio
 import base64
 import binascii
 import contextlib
+import json
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote
 
 import httpcore
 
 from suveren import trace
-from suveren.consent import REJECT_RE, ConsentProbe, counter_hits
+from suveren.consent import ConsentProbe
 from suveren.consent import Request as ConsentRequest
+from suveren.crawl import same_page_site
 from suveren.egress import EgressProxy
 from suveren.errors import ModuleError
 from suveren.net import BLOCKED, public_addresses
-from suveren.utils import registrable_domain
+from suveren.ownership import authorized_https
+from suveren.privacy import redact_reference
+from suveren.utils import registrable_domain, split_url, url_host
 
 INSTALL_HINT = (
     'для режима --browser установите Playwright: python3 -m pip install "suveren[browser]" '
@@ -56,37 +60,6 @@ SETTLE_MS = 8000
 EXTRA_SETTLE_MS = 4000
 SCROLL_SETTLE_MS = 2500
 CONSENT_SETTLE_MS = 2000
-CONSENT_SAVE_MS = 1500
-CONSENT_RECHECK_MS = 5000  # before a second look when counters fired after the refusal
-CONSENT_BUTTON_TRIES, CONSENT_BUTTON_PAUSE_MS = 12, 500  # up to 6 s for the banner
-# The first visible button, link or role=button whose short text matches the pattern; it
-# is marked for the click. Plain buttons only: a checkbox or a form is never touched.
-_FIND_REJECT = """(pattern) => {
-  const re = new RegExp(pattern, 'i');
-  const sel = 'button, a, [role=button], input[type=button], input[type=submit]';
-  // Consent managers (Usercentrics and others) draw the banner in a shadow root.
-  const els = [];
-  const walk = (root) => {
-    els.push(...root.querySelectorAll(sel));
-    for (const host of root.querySelectorAll('*')) if (host.shadowRoot) walk(host.shadowRoot);
-  };
-  walk(document);
-  for (const el of els) {
-    const text = (el.innerText || el.value || el.getAttribute('aria-label') || '')
-      .replace(/\\s+/g, ' ').trim();
-    if (!text || text.length > 40 || !re.test(text)) continue;
-    const box = el.getBoundingClientRect();
-    const style = getComputedStyle(el);
-    const form = el.closest('form');
-    if (form && form.querySelector(
-        'input[type=text], input[type=email], input[type=tel], textarea')) continue;
-    if (box.width < 1 || box.height < 1 || style.visibility === 'hidden'
-        || style.display === 'none') continue;
-    el.setAttribute('data-suveren-reject', '1');
-    return text;
-  }
-  return null;
-}"""
 
 
 @dataclass(slots=True)
@@ -97,6 +70,8 @@ class Rendered:
     requests: list[str] = field(default_factory=list)
     initiators: dict[str, str] = field(default_factory=dict)  # see Facts.initiators
     headers: dict[str, str] = field(default_factory=dict)  # the page's response headers
+    # Retain alternate initiators of the same request, including non-script resources.
+    resource_loaders: dict[str, set[str]] = field(default_factory=dict)
 
 
 def first_line(exc: BaseException) -> str:
@@ -107,18 +82,20 @@ def first_line(exc: BaseException) -> str:
 
 
 def initiator_url(initiator: dict[str, Any]) -> str:
-    """The script that started a request, from a DevTools initiator: the first frame of
-    the call stack (or of a parent stack, for async loads) that has a URL; "" when the
-    page's HTML started it."""
-    if initiator.get("type") != "script":
-        return ""
+    """The identified document or script that started the request; unknown is not the site."""
+    kind = initiator.get("type")
+    if kind == "parser":
+        # A parser can belong to a nested external document, not the audited page.
+        return str(initiator.get("url") or "unknown:")
+    if kind != "script":
+        return "unknown:"
     stack = initiator.get("stack")
     while stack:
         for frame in stack.get("callFrames", []):
             if frame.get("url"):
                 return str(frame["url"])
         stack = stack.get("parent")
-    return str(initiator.get("url") or "")
+    return str(initiator.get("url") or "unknown:")
 
 
 @dataclass(slots=True)
@@ -370,9 +347,8 @@ def _digits(text: str) -> str:
     return "".join(c for c in text if c.isdigit())
 
 
-# A field that can't be typed into (inside a closed pop-up) gets its value set the way
-# a framework sees it: the native setter and an input event. Change and blur come after
-# the value is checked (_LEAVE), as when a visitor moves on to the next field.
+# Apply the native setter to the specific element, not keyboard events sent to
+# whatever happens to have focus. Change and blur come after the value is checked.
 _SET_VALUE = """(el, value) => {
   const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value').set;
   if (el.focus) el.focus();
@@ -482,9 +458,11 @@ def foreign_frame(chain: tuple[str, ...] | list[str], page_url: str) -> str:
     doing, not a service of the site (DVORYAN's site got "Google Ads" and a demand to
     describe the transfer abroad, 2.2.2). The iframe's own address is the site's: the
     site put the map there. about:blank and srcdoc frames belong to their parent."""
-    site = registrable_domain((urlsplit(page_url).hostname or "").lower())
+    site = registrable_domain(url_host(page_url))
     for url in chain:
-        parts = urlsplit(url)
+        parts = split_url(url)
+        if parts is None:
+            continue
         if parts.scheme.lower() not in ("http", "https"):
             continue
         if registrable_domain((parts.hostname or "").lower()) != site:
@@ -542,7 +520,7 @@ class BrowserSession:
         self._context: Any = None
         self._error: type[Exception] = Exception
         self._public: dict[str, bool] = {}
-        self._egress = EgressProxy(timeout)
+        self._egress = EgressProxy(timeout, offline=allow_files)
         self.allow_files = allow_files
 
     async def __aenter__(self) -> BrowserSession:
@@ -588,51 +566,48 @@ class BrowserSession:
             raise ModuleError(f"браузер не запустился ({first_line(exc)})") from exc
         return self
 
-    async def _new_context(self) -> Any:
+    async def _new_context(self, *, form_host: str | None = None) -> Any:
         context = await self._browser.new_context(
             user_agent=user_agent(getattr(self._browser, "version", "") or ""),
             locale="ru-RU",
             viewport={"width": 1366, "height": 900},
-            ignore_https_errors=True,
+            ignore_https_errors=form_host is None,
+            # Reports embed their assets. PDF export must never contact websites.
+            offline=self.allow_files,
+            service_workers="block" if form_host or self.allow_files else "allow",
             # A site cannot drop a file on the operator's disk.
             accept_downloads=False,
         )
-        await context.route("**/*", self._only_public)
+
+        async def route_request(route: Any) -> None:
+            request = route.request
+            if (
+                form_host
+                and request.is_navigation_request()
+                and not authorized_https(request.url, form_host)
+            ):
+                await route.abort("blockedbyclient")
+                return
+            await self._only_public(route)
+
+        await context.route("**/*", route_request if form_host else self._only_public)
         return context
 
     async def consent(self, url: str, *, settle_ms: int = SETTLE_MS) -> ConsentProbe:
-        """The cookie banner experiment (consent.py) in a context of its own, with no
-        cookies: the page's requests before any action; the banner's reject button pressed,
-        as a visitor would; the page opened again in a new tab and its requests. Nothing
-        else is clicked or typed."""
-        probe = ConsentProbe(url)
+        """Observe the first load in a fresh context. Never operate page controls."""
+        probe = ConsentProbe(url, passive=True)
         context = await self._new_context()
         try:
             page = await context.new_page()
-            probe.loads.append(await self._consent_load(page, url, probe.before, settle_ms))
-            probe.button = await self._press_reject(page)
-            if probe.button is not None:
-                # The banner keeps the choice (a cookie, localStorage); the old tab is
-                # closed so its timers and farewell beacons are not counted as the new one's.
-                await page.wait_for_timeout(CONSENT_SAVE_MS)
-                with contextlib.suppress(Exception):
-                    await page.close()
-                page = await context.new_page()
-                load = await self._consent_load(page, url, probe.after, settle_ms)
+            load = await self._consent_load(page, url, probe.before, settle_ms)
+            if same_page_site(url, page.url):
                 probe.loads.append(load)
-                # Some banners save the refusal through the site's own server, and 1.5 s
-                # was too short under load: ihc.ru got "refusal ignored" in a 1000-site run
-                # and kept it fine when opened again (2026-11-21). Hits after the refusal
-                # count only if the page, opened once more after a longer wait, sends them
-                # again.
-                if counter_hits(probe.after, urlsplit(url).hostname or ""):
-                    await page.wait_for_timeout(CONSENT_RECHECK_MS)
-                    with contextlib.suppress(Exception):
-                        await page.close()
-                    page = await context.new_page()
-                    again: list[ConsentRequest] = []
-                    probe.loads.append(await self._consent_load(page, url, again, settle_ms))
-                    probe.after = again
+            else:
+                probe.before.clear()
+                target = redact_reference(page.url, origin_only=True)
+                probe.problem = (
+                    f"пробный визит ушёл на другой адрес ({target or 'адрес неизвестен'})"
+                )
         except ModuleError as exc:
             probe.problem = str(exc)
         finally:
@@ -647,7 +622,8 @@ class BrowserSession:
         started = time.monotonic()
 
         def on_request(req: Any) -> None:
-            if not foreign_frame(frame_chain(req), page.url if page.url != "about:blank" else url):
+            current = page.url if page.url != "about:blank" else url
+            if same_page_site(url, current) and not foreign_frame(frame_chain(req), current):
                 ms = int((time.monotonic() - started) * 1000)
                 into.append(ConsentRequest(req.url, req.resource_type, ms))
 
@@ -667,26 +643,6 @@ class BrowserSession:
             html = await page.content()
         return (response.status if response else None), html
 
-    async def _press_reject(self, page: Any) -> str | None:
-        """Press the first visible button whose text refuses cookies, in the page or in
-        one of its frames; its text, or None when there is none. Banners often appear a
-        few seconds after the page, so it is looked for a while."""
-        for _ in range(CONSENT_BUTTON_TRIES):
-            for frame in page.frames:
-                try:
-                    text = await frame.evaluate(_FIND_REJECT, REJECT_RE)
-                except self._error:
-                    continue
-                if not text:
-                    continue
-                try:
-                    await frame.locator("[data-suveren-reject]").first.click(timeout=5000)
-                except self._error:
-                    continue
-                return str(text)
-            await page.wait_for_timeout(CONSENT_BUTTON_PAUSE_MS)
-        return None
-
     async def _only_public(self, route: Any) -> None:
         """Every request of every page, redirects included: none goes to an internal
         address (see net.py). An early, clear refusal; the proxy (egress.py) is what
@@ -695,12 +651,23 @@ class BrowserSession:
         data:, about: and blob: never leave the browser. file: is let through only for
         printing our own report (``allow_files``): without it --pdf printed nothing on
         Windows, where the report is file:///C:/... (review of 1.1.2)."""
-        parts = urlsplit(route.request.url)
+        parts = split_url(route.request.url)
+        if parts is None:
+            await route.abort("blockedbyclient")
+            return
         scheme = parts.scheme.lower()
-        if scheme in LOCAL_SCHEMES or (scheme == "file" and self.allow_files):
+        # A Windows file: URL can also name a network share. Only local disk files
+        # and already-embedded assets belong in an offline print session.
+        local_file = (
+            scheme == "file"
+            and self.allow_files
+            and not parts.netloc
+            and not unquote(parts.path).replace("\\", "/").startswith("//")
+        )
+        if scheme in LOCAL_SCHEMES or local_file:
             await route.fallback()
             return
-        if scheme == "file":
+        if self.allow_files or scheme == "file":
             await route.abort("blockedbyclient")
             return
         host = parts.hostname or ""
@@ -731,6 +698,7 @@ class BrowserSession:
         page = await self._context.new_page()
         requests: list[str] = []
         started_by: dict[str, str] = {}
+        resource_loaders: dict[str, set[str]] = {}
 
         def on_page_request(req: Any) -> None:
             # Before the page has an address of its own, its first request is its own.
@@ -741,9 +709,13 @@ class BrowserSession:
         if initiators:
 
             def on_request(params: dict[str, Any]) -> None:
+                target = params.get("request", {}).get("url", "")
+                if not target:
+                    return
+                loader = initiator_url(params.get("initiator", {}))
+                resource_loaders.setdefault(target, set()).add(loader)
                 if params.get("type") == "Script":
-                    target = params.get("request", {}).get("url", "")
-                    started_by.setdefault(target, initiator_url(params.get("initiator", {})))
+                    started_by.setdefault(target, loader)
 
             with contextlib.suppress(Exception):
                 cdp = await self._context.new_cdp_session(page)
@@ -781,6 +753,7 @@ class BrowserSession:
                 requests=list(dict.fromkeys(requests)),
                 initiators=started_by,
                 headers=headers,
+                resource_loaders=resource_loaders,
             )
         finally:
             with contextlib.suppress(Exception):
@@ -852,18 +825,34 @@ class BrowserSession:
                 await page.close()
 
     async def fill_forms(
-        self, url: str, values: dict[str, str], *, settle_ms: int = SETTLE_MS
+        self,
+        url: str,
+        values: dict[str, str],
+        *,
+        authorized_host: str | None = None,
+        settle_ms: int = SETTLE_MS,
     ) -> FormProbe:
-        """Open ``url``, type ``values`` (kind -> text) into the name, phone, e-mail and
-        password fields without sending any form, then watch what the page sends.
-        ``filled`` holds what ended up in each field: input masks rewrite phones, and a
-        phone the mask changed is erased ("value" is then empty)."""
-        page = await self._context.new_page()
+        """Fill fields only in the main document of a confirmed HTTPS origin."""
+        if not authorized_host or not authorized_https(url, authorized_host):
+            raise ModuleError("адрес формы вне подтверждённого HTTPS-сайта")
+        context = await self._new_context(form_host=authorized_host)
+        try:
+            page = await context.new_page()
+            return await self._observe_owned_form(page, url, values, authorized_host, settle_ms)
+        finally:
+            with contextlib.suppress(Exception):
+                await context.close()
+
+    async def _observe_owned_form(
+        self, page: Any, url: str, values: dict[str, str], host: str, settle_ms: int
+    ) -> FormProbe:
         probe = FormProbe(url)
+        origin = f"https://{host}"
+        scope_error = "заполнение форм остановлено: адрес вне подтверждённого HTTPS-сайта"
         watching = False
 
         def on_request(req: Any) -> None:
-            if not watching:
+            if not watching or not authorized_https(page.url, host):
                 return
             body = b""
             with contextlib.suppress(Exception):
@@ -872,7 +861,7 @@ class BrowserSession:
 
         def on_websocket(ws: Any) -> None:
             def on_frame(payload: Any) -> None:
-                if watching:
+                if watching and authorized_https(page.url, host):
                     data = payload.encode("utf-8") if isinstance(payload, str) else payload
                     probe.sent.append(Sent(ws.url, "WS", bytes(data), websocket=True))
 
@@ -880,67 +869,96 @@ class BrowserSession:
 
         budget = KeepBudget()
 
-        def keep(_source: Any, method: Any = None, to: Any = None, body: Any = None) -> None:
-            if watching:
+        def keep(source: Any, method: Any = None, to: Any = None, body: Any = None) -> None:
+            if (
+                watching
+                and source.get("frame") == page.main_frame
+                and authorized_https(page.url, host)
+            ):
                 sent = budget.take(method, to, body)
                 if sent is not None:
                     probe.sent.append(sent)
 
         page.on("request", on_request)
         page.on("websocket", on_websocket)
+        await page.expose_binding("__suverenKeep", keep)
+        for script in (_NO_SUBMIT, _SENT_HOOK):
+            await page.add_init_script(
+                f"if (window === window.top && location.origin === {json.dumps(origin)}) "
+                f"{{ {script} }}"
+            )
         try:
-            await page.expose_binding("__suverenKeep", keep)
-            await page.add_init_script(_NO_SUBMIT)
-            await page.add_init_script(_SENT_HOOK)
+            response = await page.goto(
+                url, wait_until="domcontentloaded", timeout=self.timeout * 1000
+            )
+        except self._error as exc:
+            raise ModuleError("браузер не открыл страницу подтверждённого сайта") from exc
+        with contextlib.suppress(self._error):
+            await page.wait_for_load_state("networkidle", timeout=settle_ms)
+        probe.final_url = page.url
+        if not authorized_https(probe.final_url, host):
+            raise ModuleError(scope_error)
+        if response is None or not 200 <= response.status < 300:
+            raise ModuleError("страница подтверждённого сайта не дала успешный ответ")
+        try:
+            fields = await page.evaluate(
+                f"([origin, limit]) => location.origin === origin ? ({_FIND_FIELDS})(limit) : null",
+                [origin, MAX_FIELDS],
+            )
+        except self._error as exc:
+            raise ModuleError("браузер не прочитал поля подтверждённого сайта") from exc
+        if fields is None:
+            raise ModuleError(scope_error)
+
+        async def in_document(element: Any, expression: str, value: str = "") -> Any:
+            # The locator can be resolved after a navigation. Check the origin inside
+            # the same evaluation as the operation, before touching the element.
+            return await element.evaluate(
+                f"(el, [origin, value]) => location.origin === origin && "
+                f"el.ownerDocument === document ? ({expression})(el, value) : null",
+                [origin, value],
+                timeout=2000,
+            )
+
+        watching = True
+        for f in fields:
+            value = values.get(f["kind"], "")
+            if not value:
+                continue
+            if not authorized_https(page.url, host):
+                raise ModuleError(scope_error)
+            el = page.locator(f'[data-suveren-field="{f["i"]}"]').first
             try:
-                await page.goto(url, wait_until="domcontentloaded", timeout=self.timeout * 1000)
-            except self._error as exc:
-                raise ModuleError(f"браузер не открыл {url} ({first_line(exc)})") from exc
-            with contextlib.suppress(self._error):
-                await page.wait_for_load_state("networkidle", timeout=settle_ms)
-            probe.final_url = page.url
-            try:
-                fields = await page.evaluate(_FIND_FIELDS, MAX_FIELDS)
-            except self._error as exc:
-                raise ModuleError(f"браузер не прочитал {url} ({first_line(exc)})") from exc
-            watching = True
-            for f in fields:
-                value = values.get(f["kind"], "")
-                if not value:
-                    continue
-                el = page.locator(f'[data-suveren-field="{f["i"]}"]').first
-                try:
-                    if f["visible"]:
-                        await el.focus(timeout=2000)
-                        # Key by key, as a visitor types: keyloggers listen to keys.
-                        await el.press_sequentially(value, delay=15, timeout=10000)
-                    else:
-                        await el.evaluate(_SET_VALUE, value)
-                    f["value"] = await el.input_value(timeout=2000)
-                    if f["kind"] == "phone" and _digits(value)[-10:] not in _digits(f["value"]):
-                        # The mask made another number of it, maybe a real person's. It is
-                        # erased before the field is left: "lost lead" widgets read fields
-                        # on change and blur and hand the number to a sales manager.
-                        await el.evaluate(_SET_VALUE, "")
+                entered = await in_document(el, _SET_VALUE, value)
+                if entered is not None:
+                    f["value"] = entered
+                    if f["kind"] == "phone" and _digits(value)[-10:] not in _digits(entered):
+                        await in_document(el, _SET_VALUE)
                         f["value"] = ""
-                    await el.evaluate(_LEAVE)
-                except self._error:
-                    continue
-                probe.filled.append(f)
-            if probe.filled:
-                await page.wait_for_timeout(FORM_WATCH_MS)
-                # The visitor "leaves": recorders send what they hold.
-                with contextlib.suppress(self._error):
-                    await page.evaluate(_HIDE)
-                await page.wait_for_timeout(FORM_FLUSH_MS)
-                # None when the page went to another address meanwhile.
-                with contextlib.suppress(self._error, TypeError, ValueError):
-                    probe.submits = int(await page.evaluate("window.__suverenSubmits") or 0)
-                watching = False
-            return probe
-        finally:
-            with contextlib.suppress(Exception):
-                await page.close()
+                    await in_document(el, _LEAVE)
+            except self._error:
+                continue
+            if entered is None:
+                raise ModuleError(scope_error)
+            probe.filled.append(f)
+        if probe.filled:
+            await page.wait_for_timeout(FORM_WATCH_MS)
+            with contextlib.suppress(self._error):
+                await page.evaluate(
+                    f"(origin) => {{ if (location.origin === origin) ({_HIDE})(); }}",
+                    origin,
+                )
+            await page.wait_for_timeout(FORM_FLUSH_MS)
+            with contextlib.suppress(self._error, TypeError, ValueError):
+                probe.submits = int(
+                    await page.evaluate(
+                        "(origin) => location.origin === origin ? window.__suverenSubmits : 0",
+                        origin,
+                    )
+                    or 0
+                )
+            watching = False
+        return probe
 
     async def image_diff(self, a: bytes, b: bytes) -> float | None:
         """Share of pixels (0..1) that differ noticeably between two screenshots of the
@@ -967,7 +985,7 @@ class BrowserSession:
         async def one(url: str) -> Rendered | None:
             async with semaphore:
                 try:
-                    return await self.open(url, settle_ms=EXTRA_SETTLE_MS)
+                    return await self.open(url, settle_ms=EXTRA_SETTLE_MS, initiators=True)
                 except ModuleError:
                     return None
 

@@ -9,18 +9,20 @@ import html
 import re
 from dataclasses import dataclass
 from datetime import date, datetime
+from html.parser import HTMLParser
 from typing import Any
 
 import httpx
 
 from suveren.errors import ModuleError, describe
+from suveren.inn import is_valid_inn, is_valid_ogrn
+from suveren.registry_links import RKN_URL, rkn_card, rkn_card_number
 
 BROWSER_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/130.0 Safari/537.36"
 )
 EGRUL_URL = "https://egrul.nalog.ru/"
-RKN_URL = "https://pd.rkn.gov.ru/operators-registry/operators-list/"
 # How reports name these registers next to the date of the query.
 EGRUL_SOURCE = "ЕГРЮЛ (egrul.nalog.ru)"
 RKN_SOURCE = "Реестр операторов ПДн Роскомнадзора (pd.rkn.gov.ru)"
@@ -28,9 +30,23 @@ _ORG_NAME = re.compile(
     r"общество|акционерн|компани|предприяти|учреждени|\b(?:ооо|ао|пао|зао|оао|нко)\b", re.IGNORECASE
 )
 
+_NAME_PLACEHOLDERS = frozenset(
+    {
+        "ИП", "ООО", "АО", "ПАО", "ОАО", "ЗАО", "НКО",
+        "ИНДИВИДУАЛЬНЫЙ ПРЕДПРИНИМАТЕЛЬ", "ОБЩЕСТВО С ОГРАНИЧЕННОЙ ОТВЕТСТВЕННОСТЬЮ",
+        "ПУБЛИЧНОЕ АКЦИОНЕРНОЕ ОБЩЕСТВО", "АКЦИОНЕРНОЕ ОБЩЕСТВО",
+    }
+)  # fmt: skip
+
+
+def _proper_name(value: str | None) -> bool:
+    # A legal form alone is not a name we can compare with another registry.
+    words = " ".join(re.findall(r"[^\W_]+", (value or "").upper()))
+    return any(char.isalpha() for char in words) and words not in _NAME_PLACEHOLDERS
+
 
 def parse_ru_date(value: str | None) -> date | None:
-    if not value:
+    if not isinstance(value, str) or not value.strip():
         return None
     try:
         return datetime.strptime(value.strip(), "%d.%m.%Y").date()
@@ -50,10 +66,19 @@ class EgrulRecord:
     head: str | None
     region: str | None
     individual: bool
+    termination_unknown: bool = False
 
     @property
-    def active(self) -> bool:
-        return self.terminated is None
+    def has_name(self) -> bool:
+        return _proper_name(self.name_full) or _proper_name(self.name_short)
+
+    @property
+    def active(self) -> bool | None:
+        if self.termination_unknown or not self.has_name:
+            return None
+        if self.terminated is not None:
+            return False
+        return True if (self.inn or self.ogrn) and self.registered is not None else None
 
     @property
     def head_name(self) -> str | None:
@@ -90,6 +115,7 @@ class EgrulRecord:
             "kpp": self.kpp,
             "registered": self.registered.isoformat() if self.registered else None,
             "terminated": self.terminated.isoformat() if self.terminated else None,
+            "termination_unknown": self.termination_unknown,
             "head": self.head,
             "region": self.region,
             "individual": self.individual,
@@ -103,15 +129,38 @@ def parse_egrul_rows(payload: dict[str, Any]) -> list[EgrulRecord]:
         raise ModuleError("ЕГРЮЛ ответил в неожиданном формате")
     records = []
     for row in rows:
+        if not isinstance(row, dict):
+            raise ModuleError("ЕГРЮЛ вернул запись в неожиданном формате")
+        if any(
+            row.get(k) is not None and not isinstance(row[k], str)
+            for k in ("n", "c", "i", "o", "p", "r", "e", "g", "rn", "k")
+        ):
+            raise ModuleError("ЕГРЮЛ вернул поле записи в неожиданном формате")
+        row = {k: v.strip() if isinstance(v, str) else v for k, v in row.items()}
+        full, short = row.get("n"), row.get("c")
+        name = full if _proper_name(full) else short
+        if name is None or not _proper_name(name):
+            raise ModuleError(
+                "ЕГРЮЛ не дал наименование или ФИО в записи; организация не установлена"
+            )
+        if (row.get("i") and not is_valid_inn(row["i"])) or (
+            row.get("o") and not is_valid_ogrn(row["o"])
+        ):
+            raise ModuleError("ЕГРЮЛ вернул некорректный ИНН или ОГРН")
+        raw_ended = row.get("e")
+        ended = parse_ru_date(raw_ended)
         records.append(
             EgrulRecord(
-                name_full=row.get("n") or row.get("c") or "",
-                name_short=row.get("c"),
+                name_full=name,
+                name_short=short if _proper_name(short) else None,
                 inn=row.get("i"),
                 ogrn=row.get("o"),
                 kpp=row.get("p"),
                 registered=parse_ru_date(row.get("r")),
-                terminated=parse_ru_date(row.get("e")),
+                terminated=ended,
+                termination_unknown=raw_ended is not None
+                and bool(str(raw_ended).strip())
+                and ended is None,
                 head=row.get("g"),
                 region=row.get("rn"),
                 individual=row.get("k") == "fl",
@@ -154,7 +203,7 @@ class RknOperator:
 
     @property
     def url(self) -> str:
-        return f"{RKN_URL}?id={self.reg_number}"
+        return rkn_card(self.reg_number)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -172,12 +221,23 @@ class RknOperator:
 
 _ROW_RE = re.compile(r"<tr[^>]*>(.*?)</tr>", re.DOTALL | re.IGNORECASE)
 _CELL_RE = re.compile(r"<td[^>]*>(.*?)</td>", re.DOTALL | re.IGNORECASE)
+_INN_CELL = re.compile(r"ИНН\s*:\s*([0-9]{10}|[0-9]{12})", re.IGNORECASE)
 
 
 def _text(fragment: str) -> str:
     fragment = re.sub(r"<br\s*/?>", "\n", fragment, flags=re.IGNORECASE)
     fragment = re.sub(r"<[^>]+>", "", fragment)
     return html.unescape(fragment).replace("\xa0", " ").strip()
+
+
+class _CardLinks(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.urls: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "a":
+            self.urls.extend(v for k, v in attrs if k == "href" and v is not None)
 
 
 def parse_rkn_operators(page: str) -> list[RknOperator]:
@@ -190,11 +250,22 @@ def parse_rkn_operators(page: str) -> list[RknOperator]:
             continue
         lines = [ln.strip() for ln in _text(cells[1]).splitlines() if ln.strip()]
         inn = next(
-            (ln.split(":", 1)[1].strip() for ln in lines if ln.upper().startswith("ИНН")), None
+            (m.group(1) for ln in lines if (m := _INN_CELL.fullmatch(ln))),
+            None,
         )
+        reg_number = _text(cells[0])
+        if not rkn_card_number(reg_number) or not lines:
+            continue
+        # The number in the row must agree with the official card link. Never echo
+        # an arbitrary href, query parameter or fragment from a registry response.
+        links = _CardLinks()
+        links.feed(cells[1])
+        links.close()
+        if not any(url in (f"?id={reg_number}", rkn_card(reg_number)) for url in links.urls):
+            continue
         operators.append(
             RknOperator(
-                reg_number=_text(cells[0]),
+                reg_number=reg_number,
                 name=lines[0] if lines else "",
                 inn=inn,
                 basis=_text(cells[2]),
@@ -216,5 +287,17 @@ async def rkn_operator(client: httpx.AsyncClient, inn: str) -> RknOperator | Non
     if "<table" not in resp.text.lower():
         # A captcha or a redesigned page has no results table: that is not "not registered".
         raise ModuleError("реестр Роскомнадзора ответил страницей без таблицы результатов")
-    matches = [op for op in parse_rkn_operators(resp.text) if op.inn == inn]
-    return matches[0] if matches else None
+    operators = parse_rkn_operators(resp.text)
+    matches = [op for op in operators if op.inn == inn]
+    if matches:
+        return matches[0]
+    # The presence of a layout table is not an authoritative empty result.
+    empty = re.search(
+        r"найдено\s+записей\s*:\s*0(?![0-9])"
+        r"|по вашему запросу (?:ничего не найдено|записей не найдено)",
+        " ".join(_text(resp.text).split()),
+        re.I,
+    )
+    if empty and not operators:
+        return None
+    raise ModuleError("реестр Роскомнадзора не вернул подтверждённый результат поиска")

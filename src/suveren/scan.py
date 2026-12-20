@@ -5,16 +5,16 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
+from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, TypeVar
-from urllib.parse import urljoin, urlsplit
 
 import httpx
 
-from suveren import localsoft, trace, unknown
+from suveren import localsoft, net, trace, unknown
 from suveren.analyze import TLS_UNTRUSTED_NOTE, analyze
 from suveren.blocklist import run_blocklist
 from suveren.catalog import BY_ID
@@ -24,28 +24,33 @@ from suveren.compliance import policy_target, run_compliance
 from suveren.consent import ConsentProbe, consent_check
 from suveren.crawl import (
     DEFAULT_PAGES,
+    MAX_HTML_CHARS,
+    SITEMAP_PAGES,
     FetchedPage,
     fetch_pages,
     pick_from_sitemap,
     pick_links,
+    same_page_site,
     sitemap_urls,
 )
 from suveren.cutoff import GROUP_CUT, PAGE_TITLE, infra_check, run_cutoff
 from suveren.dataflow import run_dataflow
 from suveren.dnsutil import ResolverMode, create_resolver
 from suveren.dnszone import run_zone_checks
-from suveren.errors import ModuleError
+from suveren.errors import InvalidTargetError, ModuleError
 from suveren.formleaks import TITLE as FORM_TITLE
 from suveren.formleaks import pages_with_fields, run_form_leaks
 from suveren.logins import find_login_page
 from suveren.mailsec import run_mail_checks
 from suveren.models import Report
+from suveren.ownership import authorized_https
 from suveren.ownsite import run_own_site_checks
 from suveren.page import parse_page
 from suveren.plugins import Plugin, PluginContext, run_plugins
 from suveren.render import EXTRA_SETTLE_MS, BrowserSession
 from suveren.scenarios import build as build_scenarios
 from suveren.subdomains import run_subdomain_checks
+from suveren.utils import join_url, parse_target, split_url, url_host
 from suveren.websec import GROUP_WEB, run_web_checks
 
 # progress(stage, seconds): seconds is None when the stage starts, then its duration.
@@ -82,22 +87,44 @@ async def run_scan(
     pages: int = DEFAULT_PAGES,
     progress: Progress | None = None,
     only: frozenset[str] | set[str] | None = None,
+    required: frozenset[str] | set[str] | None = None,
     cutoff: bool = False,
     formleaks: bool = False,
     ownsite: bool = False,
+    authorized_host: str | None = None,
     form_phone: str | None = None,
     plugins: list[Plugin] | None = None,
     dkim_selectors: list[str] | None = None,
     start_path: str = "/",
+    start_scheme: str | None = None,
 ) -> Report:
     """``start_path``: the page the user named, opened instead of the root.
     ``only``: IDs of the checks to report (from ``--checks``); None reports all.
+    ``required``: IDs in that selection that must have a result; None requires all of them.
+    ``authorized_host``: exact hostname confirmed by the caller's ownership check;
+    no authorization is inferred from HTML, DNS parent names, or redirects.
     ``form_phone``: the owner's own number for the form experiment (ten digits).
     ``dkim_selectors``: the owner's DKIM selectors, tried on top of the common ones."""
+    if (ownsite or formleaks) and (not ownsite or not authorized_host or authorized_host != host):
+        raise ModuleError("активные проверки требуют подтверждения именно указанного сайта")
+    # Library callers must obey the same addressing contract as the CLI. Never
+    # reinterpret an invalid host, scheme or path as another site.
+    host = parse_target(host, domain_only=True).host
+    if start_scheme not in (None, "http", "https") or not start_path.startswith("/"):
+        raise InvalidTargetError("недопустимая схема или путь начальной страницы")
+    parsed_start = parse_target(f"{start_scheme or 'https'}://{host}{start_path}")
+    start_path = parsed_start.path
+    net.reset_offline()  # one site's dead route must not silence the next site's scan
     run = _Run(host, timeout, dns_mode, refresh, progress or _quiet)
     started = datetime.now(UTC)
     async with _stage(run.progress, "DNS, почта, хостинг, сертификат, страница"):
-        facts = await collect(host, timeout=timeout, dns_mode=dns_mode, start_path=start_path)
+        facts = await collect(
+            host,
+            timeout=timeout,
+            dns_mode=dns_mode,
+            start_path=start_path,
+            start_scheme=start_scheme,
+        )
     # Subdomains need only the domain and mostly wait on DNS and the certificate logs (up
     # to two minutes on sberbank.ru): they run alongside the other stages, not after them.
     sub_started = time.perf_counter()
@@ -107,8 +134,35 @@ async def run_scan(
         else None
     )
     try:
-        await _load_pages(run, facts, browser=browser, pages=pages, consent=compliance)
+        browser_complete = await _load_pages(
+            run, facts, browser=browser, pages=pages, consent=compliance
+        )
         report = analyze(facts, started_at=started)
+        report.requested_path = start_path
+        report.requested_scheme = start_scheme
+        if browser:
+            report.facts["browser_complete"] = bool(browser_complete)
+        report.facts["scan_scope"] = {
+            # Effective settings, not raw user URLs or query strings.
+            "modules": [
+                name
+                for name, enabled in (
+                    ("compliance", compliance), ("blocklist", blocklist), ("mail", mail),
+                    ("security", security), ("subdomains", subdomains), ("cutoff", cutoff),
+                    ("formleaks", formleaks), ("ownsite", ownsite),
+                )
+                if enabled
+            ],
+            "browser": browser,
+            "pages": pages,
+            "dns_mode": dns_mode,
+            "selected_checks": sorted(only) if only is not None else None,
+            "required_checks": (
+                sorted(only if required is None else required & only)
+                if only is not None
+                else None
+            ),
+        }  # fmt: skip
         unseen = _unknown_domains(facts, host)
         report.facts["unknown_domains"] = sorted(unseen)
         unknown.record(unseen, host)
@@ -133,7 +187,9 @@ async def run_scan(
             cutoff=cutoff,
             ownsite=ownsite,
             formleaks=formleaks,
+            authorized_host=authorized_host,
             form_phone=form_phone,
+            only=only,
         )
         if plugins:
             await _plugins_stage(run, facts, report, plugins)
@@ -143,7 +199,7 @@ async def run_scan(
             report.checks
         )
         if only is not None:
-            report.checks = narrow(report.checks, only)
+            report.checks = narrow(report.checks, only, required=required)
         report.finished_at = datetime.now(UTC)
         return report
     finally:
@@ -162,9 +218,10 @@ class _Run:
     progress: Progress
 
 
-async def _load_pages(run: _Run, facts: Facts, *, browser: bool, pages: int, consent: bool) -> None:
+async def _load_pages(run: _Run, facts: Facts, *, browser: bool, pages: int, consent: bool) -> bool:
     """The home page in a browser (``--browser``), then the inner pages over plain HTTP
     when the browser did not already read them."""
+    browser_complete = False
     if browser:
         async with _stage(
             run.progress, "Сайт в браузере" + (f" (до {pages + 1} стр.)" if pages else "")
@@ -173,8 +230,12 @@ async def _load_pages(run: _Run, facts: Facts, *, browser: bool, pages: int, con
                 await _render_site(
                     facts, run.host, timeout=max(run.timeout, 25.0), pages=pages, consent=consent
                 )
+                browser_complete = facts.rendered and not facts.page_problem
             except ModuleError as exc:
-                facts.notes.append(f"Режим --browser не сработал: {exc}. Использован обычный HTML.")
+                fallback = (
+                    "Использован обычный HTML." if not facts.rendered else "Получены не все данные."
+                )
+                facts.notes.append(f"Режим --browser не завершён: {exc}. {fallback}")
             localsoft.clean(facts)
     if pages and not facts.rendered and facts.html and not facts.page_problem:
         async with (
@@ -184,12 +245,18 @@ async def _load_pages(run: _Run, facts: Facts, *, browser: bool, pages: int, con
             links = pick_links(parse_page(facts.html), facts.final_url or "", pages)
             # Form pages the home page doesn't link to (a contacts page only in the
             # footer menu drawn by a script) are often in the sitemap.
-            links += pick_from_sitemap(
-                await sitemap_urls(client, facts.final_url or ""),
-                facts.final_url or "",
-                set(links),
-            )
-            facts.extra_pages = _usable(await fetch_pages(client, links))
+            if remaining := max(0, pages - len(links)):
+                links += pick_from_sitemap(
+                    await sitemap_urls(client, facts.final_url or ""),
+                    facts.final_url or "",
+                    set(links),
+                    limit=min(remaining, SITEMAP_PAGES),
+                )
+            skipped: Counter[str] = Counter()
+            fetched = await fetch_pages(client, links, skipped=skipped)
+            _record_inner(facts, links, fetched, skipped=skipped)
+
+    return browser_complete
 
 
 async def _laws_and_blocks(
@@ -207,11 +274,14 @@ async def _laws_and_blocks(
         if blocklist:
             async with _stage(run.progress, "Реестр блокировок"):
                 readable = bool(facts.html) and not facts.page_problem
+                ip_incomplete = "web" in facts.dns_unanswered
+                ips = [n.ip for n in facts.web]
                 checks, notes = await run_blocklist(
                     client,
                     run.host,
-                    None if "web" in facts.dns_unanswered else [n.ip for n in facts.web],
+                    ips if ips or not ip_incomplete else None,
                     refresh=run.refresh,
+                    ip_incomplete=ip_incomplete,
                     third_party=unknown.third_party_hosts(_page_urls(facts, run.host), run.host)
                     if readable
                     else None,
@@ -273,7 +343,9 @@ async def _experiments(
     cutoff: bool,
     ownsite: bool,
     formleaks: bool,
+    authorized_host: str | None,
     form_phone: str | None,
+    only: frozenset[str] | set[str] | None = None,
 ) -> None:
     """The opt-in stages, in this order: cutting the foreign services off, the owner's own
     site, the form experiment."""
@@ -287,28 +359,33 @@ async def _experiments(
             )
     if ownsite:
         async with (
-            _stage(run.progress, "Свой сайт: служебные файлы, TLS, почта"),
+            _stage(run.progress, "Свой сайт: служебные файлы и TLS"),
             make_client(run.timeout) as client,
         ):
-            resolver, _ = await create_resolver(run.dns_mode, run.timeout, client)
             report.checks += await run_own_site_checks(
-                client, resolver, facts.host, facts.domain, run.timeout
+                client, run.host, run.timeout, authorized_host=authorized_host, only=only
             )
-    if formleaks:
+    if formleaks and (only is None or "SUV-PD-012" in only):
         async with (
             _stage(run.progress, "Данные из форм до отправки (браузер)"),
             make_client(run.timeout) as client,
         ):
             report.checks.append(
                 await _form_leaks(
-                    client, facts, report, run.host, run.dns_mode, run.timeout, form_phone
+                    client,
+                    facts,
+                    report,
+                    run.host,
+                    run.dns_mode,
+                    run.timeout,
+                    form_phone,
+                    authorized_host=authorized_host,
                 )
             )
 
 
 async def _plugins_stage(run: _Run, facts: Facts, report: Report, plugins: list[Plugin]) -> None:
-    report.plugins = [{"name": p.name, "source": p.source} for p in plugins]
-    async with _stage(run.progress, "Плагины"), make_client(run.timeout) as client:
+    async with _stage(run.progress, "Плагины"):
         ctx = PluginContext(
             run.host,
             facts.domain,
@@ -316,9 +393,8 @@ async def _plugins_stage(run: _Run, facts: Facts, report: Report, plugins: list[
             "" if facts.page_problem else facts.html,
             dict(facts.headers),
             [d.to_dict() for d in report.dependencies],
-            client,
         )
-        report.checks += await run_plugins(plugins, ctx)
+        report.checks += await run_plugins(plugins, ctx, metadata=report.plugins)
 
 
 SUBDOMAIN_STAGE = "Поддомены и их захват"
@@ -382,6 +458,8 @@ async def _form_leaks(
     dns_mode: ResolverMode,
     timeout: float,
     phone: str | None = None,
+    *,
+    authorized_host: str | None = None,
 ) -> Check:
     # A bot wall over plain HTTP is no reason to skip: the experiment runs in a browser,
     # which often gets through. Only a site that did not answer at all is skipped.
@@ -389,6 +467,13 @@ async def _form_leaks(
         reason = facts.page_problem or "главная не загрузилась"
         return Check(GROUP_152, FORM_TITLE, Status.UNKNOWN, f"Не проверено: {reason}.")
     home = facts.final_url or f"https://{host}/"
+    if authorized_host != host or not authorized_https(home, authorized_host):
+        return Check(
+            GROUP_152,
+            FORM_TITLE,
+            Status.UNKNOWN,
+            "Не проверено: конечная страница вне подтверждённого HTTPS-сайта.",
+        )
     login = find_login_page(parse_page(facts.html), home)
     urls = pages_with_fields(home, [(p.url, p.html) for p in facts.extra_pages], login)
     resolver, _ = await create_resolver(dns_mode, timeout, client)
@@ -399,6 +484,7 @@ async def _form_leaks(
             Collector(resolver, client, timeout),
             timeout=max(timeout, 25.0),
             phone=phone,
+            authorized_host=authorized_host,
         )
     except Exception as exc:  # the experiment must never take the whole scan down
         reason = str(exc) if isinstance(exc, ModuleError) else f"ошибка браузера ({exc!r:.120})"
@@ -407,33 +493,50 @@ async def _form_leaks(
     return check
 
 
-def narrow(checks: list[Check], only: frozenset[str] | set[str]) -> list[Check]:
-    """The chosen checks. When a module returned none of them (DNS did not answer and
-    the mail module gave one "not checked" verdict), its "not checked" stays: it says
-    why the chosen check is missing."""
-
-    def module(c: Check) -> str | None:
-        spec = BY_ID.get(c.id)
-        return spec.module if spec else None
-
-    answered = {module(c) for c in checks if c.id in only}
-    wanted = {BY_ID[i].module for i in only if i in BY_ID}
-    return [
-        c
-        for c in checks
-        if c.id in only
-        or (c.status is Status.UNKNOWN and module(c) in wanted and module(c) not in answered)
-    ]
+def narrow(
+    checks: list[Check],
+    only: frozenset[str] | set[str],
+    *,
+    required: frozenset[str] | set[str] | None = None,
+) -> list[Check]:
+    """Keep the selected results and show every missing required result as UNKNOWN."""
+    answered = {c.id for c in checks if c.id in only}
+    missing = (only if required is None else required & only) - answered
+    wanted = {BY_ID[i].module for i in missing if i in BY_ID}
+    # Keep module diagnostics even when another check from the module did answer.
+    selected = []
+    for check in checks:
+        spec = BY_ID.get(check.id)
+        if check.id in only or (
+            check.status is Status.UNKNOWN
+            and spec is not None
+            and spec.module in wanted
+            and (spec.diagnostic or check.id == "SUV-MAIL-001")
+        ):
+            selected.append(check)
+    for i in sorted(missing):
+        if (spec := BY_ID.get(i)) is None or spec.diagnostic:
+            continue
+        selected.append(
+            Check(
+                group=spec.group,
+                title=spec.summary if spec.pattern else spec.title,
+                status=Status.UNKNOWN,
+                details="Не проверено: в выбранном режиме проверка не дала отдельного результата.",
+                id=i,
+            )
+        )
+    return selected
 
 
 async def _compliance(client: httpx.AsyncClient, facts: Facts, report: Report) -> list[Check]:
-    if not facts.html:
+    if not facts.html or facts.page_unseen:
         return [
             Check(
                 GROUP_152,
                 "Проверка 152-ФЗ",
                 Status.UNKNOWN,
-                f"Не проверено: {facts.page_problem}.",
+                f"Не проверено: {facts.page_unseen or facts.page_problem}.",
             )
         ]
     checks = await run_compliance(
@@ -463,23 +566,32 @@ async def _dataflow(
     timeout: float,
 ) -> Check:
     """SUV-PD-010: the countries the visitor's data goes to (report.facts["dataflow"])."""
-    # What a browser requested did reach those servers even if the page looks empty
-    # (2gis.ru); without a browser a bot wall's resources are the wall's, not the site's.
+    # Use browser request events as distinct observations, not proof of delivery.
+    # An unreadable page may still have browser observations.
     urls = _page_urls(facts, host)
-    if facts.rendered and facts.page_problem:
+    if facts.rendered and facts.page_problem and not facts.page_unseen:
         base = facts.final_url or f"https://{host}/"
         urls += unknown.resource_urls(facts.html, base) + facts.loaded_urls
-    if not facts.html or (facts.page_problem and (not facts.rendered or not urls)):
+    if facts.page_unseen or (facts.page_problem and (not facts.rendered or not urls)):
+        why = facts.page_unseen or facts.page_problem or "главная страница не загрузилась"
         return Check(
             GROUP_152,
             "Куда уходят данные посетителя",
             Status.UNKNOWN,
-            f"Не проверено: {facts.page_problem or 'главная страница не загрузилась'}.",
+            f"Не проверено: {why}.",
         )
     resolver, _ = await create_resolver(dns_mode, timeout, client)
-    landed = urlsplit(facts.final_url or "").hostname
+    landed = url_host(facts.final_url or "") or None
     check, rows = await run_dataflow(
-        urls, host, Collector(resolver, client, timeout), landed, report.dependencies
+        urls,
+        host,
+        Collector(resolver, client, timeout),
+        landed,
+        report.dependencies,
+        observed_urls=[
+            *facts.loaded_urls,
+            *(url for p in facts.extra_pages for url in p.loaded_urls),
+        ],
     )
     report.facts["dataflow"] = rows
     return check
@@ -492,7 +604,7 @@ def _unknown_domains(facts: Facts, host: str) -> set[str]:
 def _page_urls(facts: Facts, host: str) -> list[str]:
     """Everything the pages embed or (in the browser) requested."""
     urls: list[str] = []
-    if facts.html and not facts.page_problem:
+    if facts.html and not facts.page_problem and not facts.page_unseen:
         urls += unknown.resource_urls(facts.html, facts.final_url or f"https://{host}/")
         urls += facts.loaded_urls
     for page in facts.extra_pages:
@@ -500,34 +612,98 @@ def _page_urls(facts: Facts, host: str) -> list[str]:
     return urls
 
 
-def _usable(pages: list[FetchedPage]) -> list[FetchedPage]:
-    """Drop inner pages that are bot walls or empty shells."""
-    return [p for p in pages if not page_problem(p.status, p.html, rendered=bool(p.loaded_urls))]
+def _record_inner(
+    facts: Facts,
+    attempted: list[str],
+    pages: list[FetchedPage],
+    *,
+    rendered: bool = False,
+    skipped: Counter[str] | None = None,
+) -> None:
+    """One coverage decision for HTTP and Chromium. Never count the same final page twice."""
+    base = facts.final_url or f"https://{facts.host}{facts.start_path}"
+    seen = {base.split("#", 1)[0]}
+    reasons = Counter(skipped or {})
+    kept: list[FetchedPage] = []
+    for p in pages:
+        key = p.url.split("#", 1)[0]
+        if not same_page_site(base, p.url):
+            reasons["external"] += 1
+        elif p.status == 206 or len(p.html) > MAX_HTML_CHARS:
+            reasons["truncated"] += 1
+        elif (
+            p.status is None
+            or not 200 <= p.status < 300
+            or page_problem(p.status, p.html, rendered=rendered)
+        ):
+            reasons["unreadable"] += 1
+        elif key in seen:
+            reasons["duplicate"] += 1
+        else:
+            seen.add(key)
+            kept.append(p)
+    # open_many omits navigations that failed. Do not lose them or invent URLs for them.
+    missing = len(attempted) - len(kept) - reasons.total()
+    if missing > 0:
+        reasons["unreadable"] += missing
+    facts.extra_pages = kept
+    facts.inner_attempted = len(attempted)
+    facts.inner_skipped = dict(reasons)
 
 
 async def _render_site(
     facts: Facts, host: str, *, timeout: float, pages: int, consent: bool = False
 ) -> None:
     async with BrowserSession(timeout=timeout) as session:
-        start = facts.final_url or f"https://{host}{facts.start_path}"
+        start = facts.final_url or f"{facts.start_scheme or 'https'}://{host}{facts.start_path}"
+        # A redirect seen over HTTP is evidence, not the URL to audit in the browser.
+        if facts.external_landing:
+            start = f"{facts.start_scheme or 'https'}://{host}{facts.start_path}"
         home = await session.open(start, initiators=True)
         facts.final_url, facts.page_status, facts.html = home.final_url, home.status, home.html
         facts.loaded_urls, facts.rendered = home.requests, True
         facts.initiators = home.initiators
+        facts.resource_loaders = home.resource_loaders
         facts.browser_headers = home.headers
-        if facts.page_problem:
+        if not facts.external_landing:
+            facts.home_error = ""
+        facts.drop_external_page()
+        if not facts.external_landing:
+            if home.status == 206 or len(facts.html) > MAX_HTML_CHARS:
+                facts.html = ""
+                facts.home_error = "получен неполный ответ или достигнут лимит размера"
+            elif home.status is None or home.status < 200 or 300 <= home.status < 400:
+                facts.html = ""
+                facts.home_error = "браузер не подтвердил загрузку HTML-страницы"
+            elif "html" not in home.headers.get("content-type", "html").lower():
+                facts.html = ""
+                facts.home_error = "ответ не содержит HTML-страницу"
+        if facts.page_unseen or facts.page_problem:
             return
         home_page = parse_page(home.html)
         if pages:
             links = pick_links(home_page, home.final_url, pages)
             rendered = await session.open_many(links)
-            facts.extra_pages = _usable(
-                [FetchedPage(r.final_url, r.status, r.html, r.requests) for r in rendered]
+            _record_inner(
+                facts,
+                links,
+                [
+                    FetchedPage(r.final_url, r.status, r.html, r.requests, r.resource_loaders)
+                    for r in rendered
+                    if "html" in r.headers.get("content-type", "html").lower()
+                ],
+                rendered=True,
             )
         # Open the privacy policy here too: over plain HTTP it is often a bot wall.
-        extras = [(urljoin(home.final_url, p.path), parse_page(p.html)) for p in facts.extra_pages]
+        extras = [
+            (join_url(home.final_url, p.path) or home.final_url, parse_page(p.html))
+            for p in facts.extra_pages
+        ]
         target = policy_target(home_page, extras, home.final_url)
-        urls = [target[0]] if target and not target[0].lower().endswith(".pdf") else []
+        parts = split_url(target[0]) if target else None
+        urls = (
+            [target[0]] if target and parts and not parts.path.casefold().endswith(".pdf") else []
+        )
         # And the sign-in page: its buttons are usually drawn by a script.
         login = find_login_page(home_page, home.final_url)
         if login and login not in urls:
@@ -536,10 +712,10 @@ async def _render_site(
             with contextlib.suppress(ModuleError):
                 doc = await session.open(url, settle_ms=EXTRA_SETTLE_MS)
                 facts.prefetched[url] = FetchedPage(
-                    doc.final_url, doc.status, doc.html, doc.requests
+                    doc.final_url, doc.status, doc.html, doc.requests, doc.resource_loaders
                 )
         if consent:
-            # The home page again, with no cookies: does the banner's "reject" work?
+            # A fresh visit with no cookies; do not interact with the page's controls.
             facts.consent = consent_walls(await session.consent(home.final_url))
 
 

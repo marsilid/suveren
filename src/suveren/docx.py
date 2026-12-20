@@ -13,8 +13,10 @@ from pathlib import Path
 from xml.sax.saxutils import escape
 
 from suveren.advice import grade_label, overall_score, priorities
+from suveren.advice import incomplete as incomplete_reasons
 from suveren.fines import MODEL_NOTES, rub
 from suveren.models import Report
+from suveren.report_overview import report_overview
 from suveren.utils import clean_text
 
 _PKG = "http://schemas.openxmlformats.org/package/2006"
@@ -61,6 +63,8 @@ def _cell(content: str, width: int) -> str:
 
 
 def document_xml(report: Report) -> str:
+    report = report.for_export()
+    overview = report_overview(report)
     body = [
         _p(_run(f"Отчёт Suveren: {report.target}", bold=True, size=36)),
         _p(_run(f"Проверено {report.started_at:%d.%m.%Y}.")),
@@ -71,6 +75,25 @@ def document_xml(report: Report) -> str:
             _run(f"{report.grade} ({report.score}/100)."),
         ),
     ]
+    if overview.requested_path:
+        scheme = f" ({overview.requested_scheme.upper()})" if overview.requested_scheme else ""
+        body.append(_p(_run(f"Путь проверки: {overview.requested_path}{scheme}.")))
+    if overview.opened_url and (overview.redirected or not overview.requested_path):
+        label = "После перенаправления" if overview.redirected else "Адрес ответа"
+        body.append(_p(_run(f"{label}: {overview.opened_url}.")))
+    if overview.start_page_problem:
+        body.append(_p(_run(f"Стартовая страница не вошла в число проверенных: "
+                            f"{overview.start_page_problem}.")))  # fmt: skip
+    if overview.page_count is not None:
+        body.append(_p(_run(f"Проверено страниц: {overview.page_count}.")))
+    if overview.inner_pages:
+        readable, attempted = overview.inner_pages
+        body.append(_p(_run(f"Внутренние страницы: учтено {readable} из {attempted} попыток.")))
+    if reasons := incomplete_reasons(report):
+        body.append(_p(_run("Результат неполный: " + "; ".join(reasons) + ".")))
+    if overview.accepted_risks:
+        body.append(_p(_run(f"Принятые риски: {overview.accepted_risks}. Их не включали "
+                            "в список задач; результаты проверок приведены ниже.")))  # fmt: skip
     actions = priorities(report)[:5]
     if actions:
         body.append(_p(_run("Что сделать первым", bold=True, size=28)))
@@ -79,23 +102,25 @@ def document_xml(report: Report) -> str:
     fines = report.fines
     if fines:
         body.append(_p(_run("Штрафы", bold=True, size=28)))
-        total = f"до {rub(fines.total('legal'))}" if fines.counted else "безусловных нет"
-        small = (
-            f"; для малого и среднего бизнеса до {rub(fines.total('small_business'))}"
-            if fines.counted
-            else ""
-        )
-        body.append(_p(_run(f"Для юрлица: {total}{small}; условных: {len(fines.listed)}.")))
+        if fines.counted:
+            total = f"до {rub(fines.total('legal'))}"
+            small = f"до {rub(fines.total('small_business'))}"
+            body.append(_p(_run(f"Верхняя оценка для юрлица: {total}; для МСП: {small}.")))
+        if fines.listed:
+            body.append(_p(_run(f"Условных оценок: {len(fines.listed)}. Они не входят в сумму.")))
         body += [_p(_run(note)) for note in MODEL_NOTES]
     for group, checks in report.check_groups:
         body.append(_p(_run(group, bold=True, size=28)))
         rows = []
         for c in checks:
             status = c.status.value
+            details = _p(_run(c.title, bold=True)) + _p(_run(c.details))
+            if c.accepted:
+                details += _p(_run(f"Риск принят до {c.accepted['until']}."))
             rows.append(
                 "<w:tr>"
                 + _cell(_p(_run(STATUS_RU[status], bold=True, color=STATUS_COLOR[status])), 1500)
-                + _cell(_p(_run(c.title, bold=True)) + _p(_run(c.details)), 6500)
+                + _cell(details, 6500)
                 + _cell(_p(_run(c.id)), 1500)
                 + "</w:tr>"
             )

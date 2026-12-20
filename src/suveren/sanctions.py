@@ -18,17 +18,17 @@ import sys
 import xml.etree.ElementTree as ET
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
 import httpx
 
-from suveren.cache import cache_dir, fetch_cached, stale_days
-from suveren.checks import copy_of
+from suveren.cache import STALE_DAYS, cache_dir, fetch_cached, stale_days
 from suveren.errors import ModuleError
 from suveren.inn import classify
 
-INDEX_VERSION = 1  # bump when the cached index format changes
+INDEX_VERSION = 2  # bump when the cached index format changes
 
 
 @dataclass(frozen=True)
@@ -216,6 +216,37 @@ def extract_ids(*texts: str) -> list[str]:
     return found
 
 
+_RU = frozenset({"ru", "rus", "russia", "russian federation", "россия", "российская федерация"})
+_RU_ID = re.compile(r"(?<!\w)(?:инн|inn|огрнип|ogrnip|огрн|ogrn)(?!\w)", re.I)
+
+
+def _declared_id(number: str, kind: str = "", country: str = "") -> list[str]:
+    """Accept an exact Russian identifier only from a field that says what it is.
+
+    A passport, other jurisdiction's tax number or digits in narrative text may pass
+    the ИНН/ОГРН checksum by accident. A checksum checks the format, not the issuer.
+    """
+    kind = (kind or "").strip().casefold()
+    country = " ".join((country or "").casefold().split())
+    number = (number or "").strip()
+    if country and country not in _RU:
+        return []
+    # Some feeds label the identifier inline rather than in a separate type column.
+    label = re.match(r"^(инн|inn|огрнип|ogrnip|огрн|ogrn)\s*[:№#]?\s*(\d+)$", number, re.I)
+    if label:
+        kind, number = label.group(1).casefold(), label.group(2)
+    marker = _RU_ID.search(kind)
+    if marker:
+        expected = "inn" if marker.group(0).casefold() in {"инн", "inn"} else "ogrn"
+    elif country in _RU and re.search(r"tax (?:id|identification)|налогов", kind):
+        expected = "inn"
+    elif country in _RU and re.search(r"registration (?:number|no)", kind):
+        expected = "ogrn"
+    else:
+        return []
+    return [number] if classify(number) == expected else []
+
+
 def _local(tag: str) -> str:
     return tag.rsplit("}", 1)[-1]
 
@@ -230,7 +261,7 @@ def parse_ofac_xml(path: Path) -> Iterator[Entry]:
         programs: list[str] = []
         for child in elem:
             tag = _local(child.tag)
-            if tag in ("uid", "sdnType", "lastName", "firstName", "remarks"):
+            if tag in ("uid", "sdnType", "lastName", "firstName"):
                 fields[tag] = (child.text or "").strip()
             elif tag == "programList":
                 programs = [(p.text or "").strip() for p in child]
@@ -243,14 +274,19 @@ def parse_ofac_xml(path: Path) -> Iterator[Entry]:
             elif tag == "idList":
                 for item in child:
                     parts = {_local(x.tag): (x.text or "").strip() for x in item}
-                    ids += extract_ids(parts.get("idNumber", ""))
+                    ids += _declared_id(
+                        parts.get("idNumber", ""),
+                        parts.get("idType", ""),
+                        parts.get("idCountry", ""),
+                    )
         elem.clear()
         kind = {"Entity": "entity", "Individual": "person"}.get(fields.get("sdnType", ""))
         if kind is None:
             continue
         main = " ".join(filter(None, (fields.get("firstName"), fields.get("lastName"))))
-        ids += [i for i in extract_ids(fields.get("remarks", "")) if i not in ids]
-        yield Entry("us", fields.get("uid", ""), kind, [main, *names], ids, ", ".join(programs))
+        yield Entry(
+            "us", fields.get("uid", ""), kind, [main, *names], _unique(ids), ", ".join(programs)
+        )
 
 
 def _grouped_csv(rows: Iterable[dict[str, str]], key: str) -> Iterator[list[dict[str, str]]]:
@@ -285,8 +321,16 @@ def parse_eu_csv(path: Path) -> Iterator[Entry]:
             if kind is None:
                 continue
             names = _unique(r.get("NameAlias_WholeName", "") for r in group)
-            ids = extract_ids(
-                *(r.get("Identification_Number", "") for r in group), first.get("Entity_Remark", "")
+            ids = _unique(
+                ident
+                for r in group
+                for ident in _declared_id(
+                    r.get("Identification_Number", ""),
+                    r.get("Identification_IdentificationTypeDescription", "")
+                    or r.get("Identification_IdentificationTypeCode", ""),
+                    r.get("Identification_CountryIso2Code", "")
+                    or r.get("Identification_CountryDescription", ""),
+                )
             )
             programs = ", ".join(_unique(r.get("Entity_Regulation_Programme", "") for r in group))
             ref = first.get("Entity_EU_ReferenceNumber") or first.get("Entity_LogicalId", "")
@@ -312,10 +356,11 @@ def parse_uk_csv(path: Path) -> Iterator[Entry]:
                 given = " ".join(r.get(f"Name {i}", "") for i in range(1, 6))
                 names.append(" ".join(f"{given} {r.get('Name 6', '')}".split()))
                 names.append(r.get("Name non-latin script", ""))
-            ids = extract_ids(
-                *(r.get("National Identifier number", "") for r in group),
-                *(r.get("Business registration number (s)", "") for r in group),
-                first.get("Other Information", ""),
+            ids = _unique(
+                ident
+                for r in group
+                for column in ("National Identifier number", "Business registration number (s)")
+                for ident in _declared_id(r.get(column, ""))
             )
             yield Entry(
                 "uk", first.get("Unique ID", ""), kind, _unique(names), ids,
@@ -343,9 +388,12 @@ def parse_un_xml(path: Path) -> Iterator[Entry]:
                 if alias:
                     names.append(alias)
             elif ctag.endswith("_DOCUMENT"):
-                for x in child:
-                    if _local(x.tag) == "NUMBER":
-                        ids += extract_ids(x.text or "")
+                fields = {_local(x.tag): (x.text or "").strip() for x in child}
+                ids += _declared_id(
+                    fields.get("NUMBER", ""),
+                    fields.get("TYPE_OF_DOCUMENT", ""),
+                    fields.get("ISSUING_COUNTRY", ""),
+                )
         kind = "person" if tag == "INDIVIDUAL" else "entity"
         program = get.get("UN_LIST_TYPE", "")
         elem.clear()
@@ -375,6 +423,7 @@ class SanctionsIndex:
         notes: list[str] | None = None,
         stale: dict[str, int] | None = None,
         copies: dict[str, str] | None = None,
+        undated: list[str] | None = None,
     ) -> None:
         self.entries = entries
         self.notes = notes or []
@@ -382,6 +431,7 @@ class SanctionsIndex:
         self.copies = copies or {}
         # Source key -> age in days of a copy kept because the refresh failed.
         self.stale = stale or {}
+        self.undated = undated or []
         self.sources = sorted({e.source for e in entries})
         self.by_id: dict[str, list[Entry]] = {}
         self.by_key: dict[frozenset[str], list[Entry]] = {}
@@ -542,12 +592,70 @@ def screen_person(index: SanctionsIndex, full_name: str) -> list[Hit]:
     return hits
 
 
+def _source_date(key: str, path: Path) -> date | None:
+    """Only whole-list metadata, never a particular entry's designation/update date."""
+    try:
+        if key == "eu":
+            with path.open(encoding="utf-8-sig", newline="") as stream:
+                row = next(csv.DictReader(stream, delimiter=";"), {})
+            value = row.get("fileGenerationDate") or ""
+            return datetime.strptime(value.strip(), "%d/%m/%Y").date()
+        if key == "uk":
+            with path.open(encoding="utf-8-sig") as stream:
+                value = stream.readline(256).strip()
+            m = re.fullmatch(r"Report Date:\s*([0-9]{1,2})-([A-Za-z]{3})-([0-9]{4})", value)
+            if m:
+                months = (
+                    "jan",
+                    "feb",
+                    "mar",
+                    "apr",
+                    "may",
+                    "jun",
+                    "jul",
+                    "aug",
+                    "sep",
+                    "oct",
+                    "nov",
+                    "dec",
+                )
+                return date(int(m[3]), months.index(m[2].lower()) + 1, int(m[1]))
+        if key in {"us", "us-cons", "un"}:
+            with path.open("rb") as stream:
+                elements = ET.iterparse(stream, events=("start", "end"))
+                ancestors: list[str] = []
+                for action, el in elements:
+                    tag = _local(el.tag)
+                    if action == "start":
+                        ancestors.append(tag)
+                        if key == "un":
+                            if len(ancestors) == 1 and tag == "CONSOLIDATED_LIST":
+                                return datetime.fromisoformat(
+                                    el.attrib.get("dateGenerated", "")
+                                ).date()
+                            return None
+                        if tag == "sdnEntry":
+                            break  # later dates belong to entries, not the publication
+                    else:
+                        if (
+                            ancestors[-2:] == ["publshInformation", "Publish_Date"]
+                            and len(ancestors) == 3
+                        ):
+                            return datetime.strptime((el.text or "").strip(), "%m/%d/%Y").date()
+                        ancestors.pop()
+    except (OSError, UnicodeError, ET.ParseError, csv.Error, ValueError):
+        return None
+    return None
+
+
 async def load_index(client: httpx.AsyncClient, *, refresh: bool = False) -> SanctionsIndex:
     """Download (if stale) and parse all lists; a failed source is skipped with a note."""
     entries: list[Entry] = []
     notes: list[str] = []
     stale: dict[str, int] = {}
     copies: dict[str, str] = {}
+    undated: list[str] = []
+    today = datetime.now(UTC).date()
     for source in SOURCES:
         try:
             raw, note = await fetch_cached(client, source.url, source.filename, refresh=refresh)
@@ -556,19 +664,29 @@ async def load_index(client: httpx.AsyncClient, *, refresh: bool = False) -> San
             continue
         if note:
             notes.append(f"{source.title}: {note}")
-            days = stale_days(raw)
-            if days is not None:
-                stale[source.key] = days
         found = _cached_entries(source, raw, notes)
         if not found:
             # A list in a new format parses to nothing: it must not pass for "checked".
             notes.append(f"{source.title}: в файле не найдено ни одной записи")
         if found:
-            copies[source.key] = copy_of(source.title, raw)
+            received = datetime.fromtimestamp(raw.stat().st_mtime, UTC).date()
+            published = _source_date(source.key, raw)
+            days = stale_days(raw)
+            if published is None or published > today:
+                dated = "дата публикации не подтверждена"
+                undated.append(source.key)
+            else:
+                dated = f"дата публикации источника: {published:%d.%m.%Y}"
+                age = (today - published).days
+                if age > STALE_DAYS:
+                    days = max(days or 0, age)
+            if days is not None:
+                stale[source.key] = days
+            copies[source.key] = f"{source.title}, копия получена {received:%d.%m.%Y}; {dated}"
         entries += found
     if not entries:
         raise ModuleError("не удалось загрузить ни один санкционный список")
-    return SanctionsIndex(entries, notes, stale, copies)
+    return SanctionsIndex(entries, notes, stale, copies, undated)
 
 
 def _cached_entries(source: Source, raw: Path, notes: list[str]) -> list[Entry]:
@@ -578,7 +696,7 @@ def _cached_entries(source: Source, raw: Path, notes: list[str]) -> list[Entry]:
             data = json.loads(index_path.read_text(encoding="utf-8"))
             if data.get("version") == INDEX_VERSION:
                 return [Entry.from_json(row) for row in data["entries"]]
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
             pass
     try:
         entries = list(PARSERS[source.key](raw))

@@ -30,22 +30,52 @@ def test_graph_nodes_edges_and_depth():
 def test_check_names_what_the_site_did_not_choose():
     check = graph_check(build(INITIATORS, "site.ru"))
     assert check.status is Status.WARN and check.id == "SUV-WEB-011"
-    assert "4 сторонних компаний" in check.details and "2 из них" in check.details
+    assert "доменов в журнале: 4" in check.details and "сторонний источник (2)" in check.details
     assert "3 звена" in check.details
     direct = {"https://mc.yandex.ru/metrika/tag.js": ""}
     assert graph_check(build(direct, "site.ru")).status is Status.OK
     assert graph_check(build({}, "site.ru")).status is Status.OK
 
 
-def test_unknown_loader_and_one_link_read_right():
-    # 1000-site run, 2026-11-21: "trisigma.io — через ;" and "цепочка — 1 звена".
-    from suveren.scriptgraph import Graph
+def test_missing_origin_is_not_a_zero_length_path():
+    # A → B is observed, but there is no edge from the site to A.
+    ll = {"https://b.example/b.js": "https://a.example/a.js"}
+    graph = build(ll, "site.ru")
+    assert graph.depth == {SITE: 0}
+    assert graph.indirect == ["b.example"]
+    check = graph_check(graph)
+    assert check.status is Status.WARN
+    assert "b.example — через a.example" in check.details
+    assert "длина неизвестна" in check.details and "0 звеньев" not in check.details
+    image = svg(graph)
+    assert "a.example → b.example" in image and "Путь от сайта не установлен" in image
+    assert "site.ru →" not in image
 
-    # A third party with no known loader: not loaded by the site, by nobody we saw.
-    g = Graph(nodes={SITE: "сайт", "t.io": "trisigma.io"}, depth={"t.io": 1})
-    details = graph_check(g).details
-    assert "trisigma.io — через скрипт, который не удалось определить" in details
-    assert "1 звено." in details and "через ;" not in details
+
+def test_unattributed_script_requests_stay_unknown_instead_of_becoming_direct():
+    for source in ({}, {"type": "parser"}, {"type": "script", "stack": {}}, {"type": "other"}):
+        marker = initiator_url(source)
+        graph = build({"https://a.example/a.js": marker}, "site.ru")
+        assert not graph.edges and graph.indirect == []
+        assert graph_check(graph).status is Status.UNKNOWN
+        assert "загрузчик неизвестен" in svg(graph)
+
+
+def test_closed_cycle_and_reachable_component_remain_separate():
+    graph = build(
+        {
+            "https://a.example/a.js": "https://b.example/b.js",
+            "https://b.example/b.js": "https://a.example/a.js",
+            "https://known.example/k.js": "",
+        },
+        "site.ru",
+    )
+    assert graph.depth == {SITE: 0, "known.example": 1}
+    check = graph_check(graph)
+    assert "1 звено." in check.details and "длина неизвестна" in check.details
+    image = svg(graph)
+    assert "a.example → b.example" in image and "b.example → a.example" in image
+    assert "site.ru → known.example" in image
 
 
 def test_svg_is_self_contained_and_escaped():
@@ -58,7 +88,15 @@ def test_svg_is_self_contained_and_escaped():
 
 def test_initiator_from_devtools_stack():
     parser = {"type": "parser", "url": "https://site.ru/"}
-    assert initiator_url(parser) == ""
+    assert initiator_url(parser) == "https://site.ru/"
+    assert build({"https://a.example/a.js": initiator_url(parser)}, "site.ru").edges == {
+        (SITE, "a.example")
+    }
+    parser["url"] = "https://frame.invalid/"
+    framed = build({"https://a.example/a.js": initiator_url(parser)}, "site.ru")
+    assert ("frame.invalid", "a.example") in framed.edges and SITE not in framed.loaders(
+        "a.example"
+    )
     nested = {
         "type": "script",
         "stack": {

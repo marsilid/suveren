@@ -183,7 +183,8 @@ def test_update_downloads_every_list(tmp_path, monkeypatch):
         if host == "scsanctions.un.org":
             return httpx.Response(200, content=(fixtures / "un_sample.xml").read_bytes())
         if "antifilter" in host:
-            return httpx.Response(200, text="blocked.example\n")
+            records = "blocked.example\n" if request.url.path.endswith(DOMAINS) else "192.0.2.1\n"
+            return httpx.Response(200, text=records)
         if host == "download.db-ip.com":
             return httpx.Response(200, content=b"5.0.0.0,5.0.0.255,RU\n")
         raise AssertionError(f"a real request to {request.url}")

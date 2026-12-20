@@ -1,0 +1,34 @@
+  .audit-heading { margin: 10px 0 16px; }
+  .audit-heading h1 { margin: 0 0 3px; }
+  .audit-scope { display: flex; flex-wrap: wrap; gap: 2px 16px; }
+  .audit-scope, .audit-detail { margin: 0; color: var(--muted); font-size: 14px; overflow-wrap: anywhere; }
+  .audit-scope code, .audit-detail code { font: inherit; color: var(--text); }
+  .audit-hero { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
+                gap: 12px 24px; padding: 20px 24px 12px; }
+  .audit-hero p, .audit-hero h2, .audit-hero h3 { margin: 0; }
+  .audit-hero .audit-eyebrow { font-size: 14px; }
+  .audit-score { display: flex; align-items: baseline; gap: 5px; line-height: 1.12; }
+  .audit-score strong { font-size: clamp(42px, 5vw, 58px); font-weight: 700; font-variant-numeric: tabular-nums; }
+  .audit-score span { font-size: 18px; color: var(--muted); }
+  .audit-hero .audit-coverage { margin-top: 6px; font-size: 14px; }
+  .audit-coverage b { color: var(--medium); }
+  .audit-next { margin-top: 10px; }
+  .audit-next p { line-height: 1.4; overflow-wrap: anywhere; }
+  .audit-cta { display: inline-flex; gap: 8px; align-items: center; min-height: 40px;
+               margin-top: 5px; color: var(--accent); font-weight: 700;
+               text-decoration: underline; text-underline-offset: 3px; }
+  .audit-secondary { align-self: start; border-left: 1px solid var(--border); padding-left: 22px; }
+  .audit-secondary h3 { font-size: 15px; }
+  .audit-secondary h3 span { display: inline-block; font-size: 17px; margin-left: 4px; white-space: nowrap; }
+  .audit-secondary p { font-size: 13px; color: var(--muted); margin-top: 3px; overflow-wrap: anywhere; }
+  .audit-method { grid-column: 1 / -1; border-top: 1px solid var(--border); }
+  .audit-method summary { padding: 7px 0 3px; font-size: 13px; color: var(--muted); cursor: pointer; }
+  .audit-method-content { display: flex; align-items: baseline; gap: 8px; margin-top: 4px; font-size: 13px; }
+  .audit-letter { flex: none; font-weight: 700; }
+  @media screen and (max-width: 650px) {
+    .audit-heading { margin-bottom: 12px; }
+    .audit-hero { grid-template-columns: 1fr; gap: 9px; padding: 15px 16px 8px; }
+    .audit-secondary { padding: 9px 0 0; border-left: none; border-top: 1px solid var(--border); }
+    .audit-hero .audit-eyebrow { font-size: 13px; }
+    .audit-scope, .audit-detail { font-size: 13px; }
+  }

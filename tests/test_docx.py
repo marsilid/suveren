@@ -35,3 +35,37 @@ def test_docx_of_an_empty_report():
     xml = document_xml(Report("a.ru"))
     minidom.parseString(xml)
     assert "Что сделать первым" not in xml
+
+
+def test_docx_explains_incomplete_scope_and_accepted_conditional_risk():
+    r = Report(
+        "shop.example",
+        requested_path="/preview/?session=private-query",
+        requested_scheme="http",
+        facts={
+            "scan_scope": {"browser": True},
+            "browser_complete": False,
+            "final_url": "https://shop.example/preview/?token=private-query",
+            "page_problem": None,
+            "extra_pages": [],
+        },
+        checks=[
+            Check(
+                "Другие требования законов",
+                "Демонстрационная проверка",
+                Status.FAIL,
+                details="Наблюдалась ссылка https://other.example/example/?key=private-query.",
+                id="SUV-LAW-001",
+                accepted={"until": "2030-01-01", "author": "Студия", "reason": "Фикстура."},
+            ),
+        ],
+    )
+    xml = document_xml(r)
+    minidom.parseString(xml)
+    assert "Путь проверки: /preview/ (HTTP)." in xml
+    assert "После перенаправления: https://shop.example/preview/." in xml
+    assert "Проверено страниц: 1" in xml and "запрошенный сбор в Chromium" in xml
+    assert "Принятые риски: 1" in xml and "Риск принят до 2030-01-01" in xml
+    assert "Что сделать первым" not in xml and "проблема" in xml
+    assert "Условных оценок: 1" in xml and "безусловных нет" not in xml
+    assert "private-query" not in xml

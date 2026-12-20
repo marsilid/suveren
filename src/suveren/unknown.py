@@ -13,18 +13,16 @@ from collections.abc import Iterable
 from datetime import date
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin, urlsplit
 
 from suveren.cache import cache_dir
-from suveren.page import document_base
-from suveren.services import ALL_SERVICES
-from suveren.utils import registrable_domain
+from suveren.page import active_markup, document_base
+from suveren.services import request_services
+from suveren.utils import join_url, registrable_domain, split_url
 
 _RESOURCE = re.compile(
     r"<(?:script|iframe|link|img|source|embed|video|audio)\b[^>]*?\s(?:src|href)\s*=\s*[\"']([^\"']+)",
     re.IGNORECASE,
 )
-_PATTERNS = tuple(rx for s in ALL_SERVICES for rx in s._page_re)
 MAX_EXAMPLES = 5
 # The tally names the sites that were checked, so it is kept small: the domains seen
 # most recently, then most often, stay.
@@ -38,19 +36,20 @@ _COMMENT = re.compile(r"<!--.*?(?:-->|$)", re.DOTALL)
 
 def resource_urls(html: str, base: str) -> list[str]:
     """Absolute URLs of resources a page embeds (scripts, styles, frames, media)."""
-    html = _COMMENT.sub("", html)
+    html = active_markup(_COMMENT.sub("", html))
     base = document_base(base, html)
     urls = []
     for raw in _RESOURCE.findall(html):
         if raw.startswith(("data:", "javascript:", "#", "mailto:")):
             continue
-        urls.append(urljoin(base, raw))
+        url = join_url(base, raw)
+        if url is not None:
+            urls.append(url)
     return urls
 
 
 def _known(url: str) -> bool:
-    text = url.lower()
-    return any(rx.search(text) for rx in _PATTERNS)
+    return bool(request_services(url))
 
 
 def third_party_hosts(urls: Iterable[str], site: str) -> set[str]:
@@ -58,7 +57,10 @@ def third_party_hosts(urls: Iterable[str], site: str) -> set[str]:
     own = registrable_domain(site)
     hosts = set()
     for url in urls:
-        host = (urlsplit(url).hostname or "").lower().rstrip(".")
+        parts = split_url(url)
+        if parts is None:
+            continue
+        host = (parts.hostname or "").lower().rstrip(".")
         if (
             host
             and "." in host
@@ -74,7 +76,10 @@ def unknown_domains(urls: Iterable[str], site: str) -> set[str]:
     own = registrable_domain(site)
     found: set[str] = set()
     for url in urls:
-        host = (urlsplit(url).hostname or "").lower()
+        parts = split_url(url)
+        if parts is None:
+            continue
+        host = (parts.hostname or "").lower()
         if not host or "." not in host or host.replace(".", "").isdigit():
             continue
         domain = registrable_domain(host)

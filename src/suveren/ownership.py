@@ -25,10 +25,25 @@ import httpx
 from suveren.cache import cache_dir
 from suveren.dnsutil import DnsLookupError, DnsResolver
 from suveren.errors import TIMEOUTS
+from suveren.utils import split_url
 
 TXT_LABEL = "_suveren-verify"
 FILE_PATH = "/.well-known/suveren-verify.txt"
 PREFIX = "suveren-verify="
+
+
+def authorized_https(url: str, host: str | None) -> bool:
+    """Whether an active action would stay on the exact confirmed HTTPS origin."""
+    parts = split_url(url)
+    return bool(
+        host
+        and parts is not None
+        and parts.scheme == "https"
+        and parts.hostname == host
+        and parts.port in (None, 443)
+        and parts.username is None
+        and parts.password is None
+    )
 
 
 def token_for(domain: str) -> str:

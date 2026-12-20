@@ -48,7 +48,10 @@ def test_terminal_shows_markup_from_the_site_as_text():
         "Найдена: [link=https://evil.example]политика[/link] [bold red]x[/]",
     )
     text = _render(print_checks, [check])
-    assert "[link=https://evil.example]" in text and "[bold red]x[/]" in text
+    # Rich can soft-wrap a literal tag between its words, even in a wide terminal.
+    visible = " ".join(text.split())
+    assert "[link=https://evil.example]политика[/link]" in visible
+    assert "[bold red]x[/]" in visible
     assert "\x1b]8;" not in text  # no hyperlink escape was made from it
 
 

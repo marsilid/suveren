@@ -14,6 +14,15 @@
   "schema_version": {"type": "string", "pattern": "^1\\.[0-9]+$"},
   "tool_version": {"type": "string"},
   "target": {"type": "string", "description": "Адрес, который проверяли."},
+  "requested_page": {
+   "type": "object",
+   "description": "С 1.13: безопасный идентификатор запрошенной страницы, не конечный URL. Для старого отчёта или скрытого пути сравнение ограничено.",
+   "required": ["scheme", "path"],
+   "properties": {
+    "scheme": {"enum": ["auto", "https", "http"]},
+    "path": {"type": ["string", "null"], "description": "Путь без параметров и фрагмента. null, если не известен или содержал скрытые данные."}
+   }
+  },
   "started_at": {"type": "string", "format": "date-time"},
   "finished_at": {"type": ["string", "null"], "format": "date-time"},
   "score": {"type": "integer", "minimum": 0, "maximum": 100, "description": "Оценка независимости от иностранных сервисов."},
@@ -22,8 +31,8 @@
   "overall_grade": {"$ref": "#/$defs/grade"},
   "countries": {
    "type": "object",
-   "description": "Код страны → число зависимостей от сервисов этой страны.",
-   "additionalProperties": {"type": "integer", "minimum": 0}
+   "description": "Код страны → доля в процентах среди зависимостей с известной страной. Округление до целых; сумма может отличаться от 100. При отсутствии известных стран объект пуст.",
+   "additionalProperties": {"type": "integer", "minimum": 0, "maximum": 100}
   },
   "findings": {"type": "array", "items": {"$ref": "#/$defs/finding"}},
   "dependencies": {"type": "array", "items": {"$ref": "#/$defs/dependency"}},
@@ -41,14 +50,28 @@
     "page_problem": {"type": ["string", "null"]},
     "page_unseen": {"type": ["string", "null"], "description": "С 1.5. Почему страницу сайта не удалось увидеть: ничего не пришло, стена от ботов или страница ошибки. Тогда обе оценки не выше B."},
     "dns_unanswered": {"type": "array", "items": {"enum": ["ns", "mx", "web"]}, "description": "С 1.7. DNS-запросы сайта без ответа: ns — DNS-серверы, mx — почтовые серверы, web — IP-адреса и хостинг. Сервисы за ними не видны: оценка неполная, обе оценки не выше B."},
-    "rendered": {"type": "boolean"}
+    "rendered": {"type": "boolean"},
+    "browser_complete": {"type": "boolean", "description": "С 1.13, только при запрошенном браузере: этап Chromium успешно закончен, стартовая страница прочитана. false = пробел в охвате, даже если получен обычный HTML."},
+    "scan_scope": {
+     "type": "object",
+     "description": "С 1.12. Эффективные настройки сбора без адресов и параметров URL; помогают заметить несопоставимые прогоны.",
+     "required": ["modules", "browser", "pages", "dns_mode", "selected_checks", "required_checks"],
+     "properties": {
+      "modules": {"type": "array", "items": {"type": "string"}},
+      "browser": {"type": "boolean"},
+      "pages": {"type": "integer", "minimum": 0},
+      "dns_mode": {"type": "string"},
+      "selected_checks": {"type": ["array", "null"], "items": {"type": "string"}},
+      "required_checks": {"type": ["array", "null"], "items": {"type": "string"}}
+     }
+    }
    }
   },
   "notes": {"type": "array", "items": {"type": "string"}},
   "overall_incomplete": {
    "type": "array",
    "items": {"type": "string"},
-   "description": "С 1.3. Почему общая оценка неполная: разделы, которые не удалось проверить, или доля непроверенного. Пусто — оценка полная. Неполную оценку нельзя сравнивать с полной: без раздела пропадают и его проблемы."
+   "description": "С 1.3. Почему общая оценка неполная: недоступные источники, целые разделы или проверки без результата. Пусто — известных пропусков в выбранном объёме нет. Неполную оценку нельзя сравнивать с полной."
   },
   "plugins": {
    "type": "array",
@@ -72,6 +95,24 @@
     "incomplete": {"type": "array", "description": "С 1.6: [почему неполная раньше, почему неполная сейчас], пустые списки — полная.", "items": {"type": "array", "items": {"type": "string"}}},
     "appeared": {"type": "array", "description": "С 1.6: проверки, которых не было в раннем отчёте.", "items": {"type": "string"}},
     "vanished": {"type": "array", "description": "С 1.6: проверки, которых нет в позднем отчёте.", "items": {"type": "string"}},
+    "score": {"type": "array", "items": {"type": ["integer", "null"]}, "minItems": 2, "maxItems": 2},
+    "overall_score": {"type": "array", "items": {"type": ["integer", "null"]}, "minItems": 2, "maxItems": 2},
+    "identity_uncertain": {"type": "boolean", "description": "С 1.13: исходную страницу нельзя установить, изменения не оценивались."},
+    "scope_changed": {"type": "boolean", "description": "С 1.12: фактические режимы или состав проверки отличаются."},
+    "updated": {
+     "type": "array",
+     "description": "С 1.12: менялись классификационные данные уже известной зависимости.",
+     "items": {
+      "type": "object",
+      "required": ["category", "service", "before", "after"],
+      "properties": {
+       "category": {"type": "string"},
+       "service": {"type": "string"},
+       "before": {"type": "object"},
+       "after": {"type": "object"}
+      }
+     }
+    },
     "checks": {
      "type": "array",
      "items": {
@@ -157,7 +198,8 @@
     "evidence": {"type": "string"},
     "severity": {"type": ["string", "null"]},
     "note": {"type": "string"},
-    "located": {"type": ["string", "null"], "description": "С 1.10. Только хостинг: страна, где физически стоит сервер, по базе DB-IP (country — страна владельца сети). null — база не ответила или адрес CDN."}
+    "located": {"type": ["string", "null"], "description": "Геолокация видимого адреса (country — юрисдикция владельца или провайдера), не место хранения базы."},
+    "located_by": {"type": "string", "description": "Источник и дата данных геолокации видимого адреса."}
    }
   },
   "fines": {

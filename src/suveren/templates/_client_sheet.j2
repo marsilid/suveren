@@ -1,0 +1,59 @@
+{# Same brief for the standalone --summary and the full report's optional print mode. #}
+{% from "_logo.j2" import wordmark %}
+{% set fines = report.fines %}
+{% set dense = report.target | length > 60 or (overview.requested_path or overview.opened_url or '') | length > 90 or (brand and brand.name | length > 60) or overview.redirected or overview.inner_pages %}
+<article class="client-sheet{% if standalone_brief %} client-standalone{% else %} client-embedded{% endif %}{% if dense %} client-dense{% endif %}" aria-label="Сводка для клиента">
+  <header class="top">
+    {% if brand %}<span class="brand">{% if brand.logo %}<img class="brand-logo" src="{{ brand.logo }}" alt="">{% endif %}{{ brand.name | truncate(96, true, '…', 0) }}</span>{% else %}{{ wordmark() }}{% endif %}
+    <span class="meta">{{ report.started_at | msk }}</span>
+  </header>
+  <p class="client-kicker">Сводка для клиента</p>
+  <h1 class="client-name">{{ report.target }}</h1>
+  <p class="client-scope">
+    {% if overview.requested_path %}Путь проверки: <strong>{{ overview.requested_path | truncate(130, true, '…', 0) }}</strong>{% if overview.requested_scheme %} ({{ overview.requested_scheme | upper }}){% endif %}. {% elif overview.opened_url %}Адрес ответа: <strong>{{ overview.opened_url | truncate(145, true, '…', 0) }}</strong>. {% endif %}
+    {% if overview.redirected %}После перенаправления: <strong>{{ overview.opened_url | truncate(145, true, '…', 0) }}</strong>. {% endif %}
+    {% if overview.start_page_problem %}Стартовая страница не вошла в число проверенных. {% endif %}
+    {% if overview.page_count is not none %}Проверено страниц: {{ overview.page_count }}. {% endif %}
+    {% if overview.inner_pages %}Внутренние страницы: учтено {{ overview.inner_pages[0] }} из {{ overview.inner_pages[1] }} попыток. {% endif %}
+    DNS и почта относятся к домену, а не к отдельной странице.
+  </p>
+
+  <div class="client-metric">
+    <div><p class="client-eyebrow">Общая оценка:</p><p class="client-score">{{ overall.score }}<span>/100</span></p></div>
+    <div class="client-coverage">
+      {% if overall.label | length > 1 %}<strong>Результат неполный</strong>{% else %}<strong>Охват проверки</strong>{% endif %}
+      {% if overview.gap %}<p>Без результата: {{ overview.gap[0] }} из {{ overview.gap[1] }} проверок. Они не считаются успешными.</p>
+      {% if overview.missed %}<p>Не удалось проверить: {{ overview.missed | join(', ') | truncate(195, false, '…', 0) }}.</p>{% endif %}
+      {% else %}<p>{{ (overall.scope[:1] | upper ~ overall.scope[1:]) | truncate(195, false, '…', 0) }}.</p>{% endif %}
+      <p class="client-grade-ref">Класс: <b>{{ overall.label }}</b></p>
+    </div>
+  </div>
+  <p class="client-secondary">Независимость от иностранных сервисов: <b>{{ report.score }}/100</b>. {% if report.independence_incomplete %}Охват зависимостей неполный.{% else %}Это отдельный показатель, не общая оценка.{% endif %}</p>
+
+  <section class="client-block">
+    <h2 class="client-block-title">Главные риски и что сделать</h2>
+    {% set candidates = [] %}
+    {# Prefer distinct kinds on a tie, but never let a migration outrank a confirmed issue. #}
+    {% for g in owner_action_groups if g.items %}{% set _ = candidates.append((g, g.items[0])) %}{% endfor %}
+    {% for g in owner_action_groups %}{% for a in g.items[1:] %}{% set _ = candidates.append((g, a)) %}{% endfor %}{% endfor %}
+    {% set selected = (candidates | sort(attribute='1.priority'))[:3] %}
+    {% if selected %}
+    <ol class="client-actions">{% for g, a in selected %}
+      <li><div class="client-task-meta">{{ g.label }} · {{ a.owner }}</div><b>{{ a.title | truncate(132, false, '…', 0) }}</b>{% if a.detail %}<p>{{ a.detail | brief_note }}</p>{% endif %}</li>
+    {% endfor %}</ol>
+    {% elif overview.accepted_risks %}<p>Открытых задач по подтверждённым находкам нет.</p>
+    {% elif overall.label | length > 1 %}<p>Приоритетных действий по подтверждённым находкам нет. Часть результатов отсутствует.</p>
+    {% elif not report.checks %}<p>Проверки по разделам не выполнялись. По наблюдаемым зависимостям срочных действий не выделено.</p>
+    {% else %}<p>Серьёзных рисков не найдено в пределах выполненных проверок.</p>{% endif %}
+    {% if overview.accepted_risks %}<p class="accepted-client"><b>Принятые риски: {{ overview.accepted_risks }}.</b> Их не включали в список задач; результаты проверок сохранены в полном отчёте.</p>{% endif %}
+  </section>
+
+  <div class="client-closing">
+  {% if fines %}<section class="client-block client-fines">
+    <h2 class="client-block-title">Штрафы: оценка риска</h2>
+    {% if fines.counted %}<p><b>До {{ fines.total('legal') | rub }}</b> для юрлица; до {{ fines.total('small_business') | rub }} для малого и среднего бизнеса. Это верхняя оценка по найденным признакам, а не назначенный штраф.</p>{% else %}<p>По найденным признакам нет безусловно учитываемой суммы.</p>{% endif %}
+    {% if fines.listed %}<p>Возможны при условиях, которые не видны снаружи: {{ fines.listed | length }}. В сумму они не входят.</p>{% endif %}
+  </section>{% endif %}
+  <p class="client-end">В сводке до трёх действий. Все проверки, доказательства и источники остаются в полном отчёте. Это не юридическое заключение. Suveren v{{ version }}.</p>
+  </div>
+</article>

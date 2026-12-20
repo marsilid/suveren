@@ -145,4 +145,41 @@ def test_a_page_without_results_table_is_not_unregistered():
 
     with pytest.raises(ModuleError, match="без таблицы"):
         asyncio.run(go("<html><body>Введите код с картинки</body></html>"))
-    assert asyncio.run(go("<html><table><tr><th>Номер</th></tr></table></html>")) is None
+    with pytest.raises(ModuleError, match="подтверждённый результат"):
+        asyncio.run(go("<html><table><tr><th>Номер</th></tr></table></html>"))
+    assert asyncio.run(go("<table><tr><td>Найдено записей: 0</td></tr></table>")) is None
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        {"i": "7707083893"},
+        {"i": "7707083893", "n": "  "},
+        {"i": "7707083893", "n": {"text": "Demo"}},
+        {"i": "7707083893", "n": "123456"},
+        {"i": "7707083893", "n": "ООО", "r": "31.01.2015"},
+        {"i": "7707083893", "n": "Общество с ограниченной ответственностью", "r": "31.01.2015"},
+        {"i": "0000000000", "n": "Демо"},
+    ],
+)
+def test_an_identifier_only_or_malformed_egrul_row_cannot_establish_activity(record):
+    with pytest.raises(ModuleError):
+        parse_egrul_rows({"rows": [record]})
+
+
+def test_partial_egrul_info_cannot_certify_activity():
+    [row] = parse_egrul_rows({"rows": [{"n": "Демо", "i": "7707083893"}]})
+    assert row.active is None
+
+
+@pytest.mark.parametrize(
+    "reference",
+    ["?id=99-1234", "?id=11-0187199&token=private", "https://example.test/?id=11-0187199"],
+)
+def test_rkn_does_not_use_arbitrary_card_links(reference):
+    assert not parse_rkn_operators(RKN_ROW.replace('href="?id=11-0187199"', f'href="{reference}"'))
+
+
+def test_a_company_can_have_a_numeric_name_after_the_legal_form():
+    [row] = parse_egrul_rows({"rows": [{"n": "ООО «2020»", "i": "7707083893", "r": "31.01.2015"}]})
+    assert row.active is True and row.name_full == "ООО «2020»"

@@ -68,8 +68,9 @@ def test_scan_reads_own_scripts_and_pages():
                 [("главная", f"<script>x='{TELEGRAM}'</script>")],
             )
 
-    leaks, sources = asyncio.run(go())
-    assert sources == 3
+    leaks, coverage = asyncio.run(go())
+    assert coverage.incomplete
+    assert coverage.sources == 2  # one inline page and the one file actually read
     assert {(x.kind, x.where) for x in leaks} == {
         ("ключ доступа AWS", "site.ru/static/app.js"),
         ("токен Telegram-бота", "код страницы главная"),

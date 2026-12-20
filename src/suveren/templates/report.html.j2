@@ -1,68 +1,51 @@
 {% extends "base.html.j2" %}
+{% block print_styles %}{% include "_print_styles.j2" %}{% endblock %}
 {% from "_logo.j2" import wordmark %}
+{% import "_report_evidence.j2" as proof %}
+{% from "_report_controls.html.j2" import section_menu, report_filters %}
 {% block title %}{{ brand.name if brand else 'Suveren' }} — {{ report.target }}{% endblock %}
 {% block content %}
+  {% if report.checks or report.findings %}<a class="report-skip" href="#report-details">Перейти к результатам проверок</a>{% endif %}
 {% set fines = report.fines %}
 {# Aggregate skipped checks once so the "403 / timeout" boilerplate is not repeated per finding. #}
 {% set unknown_all = [] %}
 {% for g, items in report.check_groups %}{% for c in items if c.status.value == "unknown" %}{% set _ = unknown_all.append(c) %}{% endfor %}{% endfor %}
 {% set dedup_unknown = unknown_all | length >= 3 %}
 {% macro render_group(group, items, index) %}
-{% set fines = report.fines %}
   <h2 id="checks-{{ index }}">{{ group }}</h2>
-  {% if fines and group.startswith("Персональные") %}
-  {% if fines.counted %}<div class="card fines">{% else %}<details class="card fines calm">{% endif %}
-    {% if fines.counted %}
-    <h3>Потенциальные штрафы: до {{ fines.total("legal") | rub }} для юрлица</h3>
-    <p class="muted-sum">Для ИП — до {{ fines.total("sole_trader") | rub }}, для малого и среднего бизнеса — до {{ fines.total("small_business") | rub }}. Сумма максимальных штрафов по найденным проблемам, по одной статье на каждую. Штрафы, которые зависят от обстоятельств, не видных снаружи, показаны ниже, но в сумму не входят.</p>
-    {% else %}
-    <summary>Безусловных штрафов нет · возможны в зависимости от обстоятельств: {{ fines.items | length }}</summary>
-    {% endif %}
-    <div class="table-wrap cards-on-mobile">
-    <table>
-      <thead><tr><th>Нарушение</th><th>Статья</th><th>Юрлицо</th><th>МСП</th><th>ИП</th><th>Должностное лицо</th><th>Повторно, юрлицо</th></tr></thead>
-      <tbody>
-      {% for i in fines.items %}
-        <tr{% if not i.counted %} class="possible"{% endif %}>
-          <td data-label="Нарушение">{{ i.title }}{% if i.note %}<br><small>{{ i.note }}</small>{% endif %}{% if not i.counted %}<br><small>условный: не входит в сумму</small>{% endif %}</td>
-          <td data-label="Статья"><a href="{{ i.fine.url }}" target="_blank" rel="noopener">{{ i.fine.article }}</a></td>
-          <td data-label="Юрлицо">{{ i.fine.legal | span }}</td>
-          <td data-label="МСП">{{ i.fine.small_business | span }}</td>
-          <td data-label="ИП">{{ i.fine.sole_trader | span }}</td>
-          <td data-label="Должностное лицо">{{ i.fine.official | span }}</td>
-          <td data-label="Повторно, юрлицо">{% if i.fine.repeat_legal %}{{ i.fine.repeat_legal | span }} ({{ i.fine.repeat_article }}){% else %}—{% endif %}</td>
-        </tr>
-      {% endfor %}
-      </tbody>
-    </table>
-    </div>
-    <p class="muted-sum">{{ fines_disclaimer }}</p>
-    <ul class="muted-sum">{% for note in fines_notes %}<li>{{ note }}</li>{% endfor %}</ul>
-  {% if fines.counted %}</div>{% else %}</details>{% endif %}
-  {% endif %}
   {# The data-flow table below lists the countries; cross-border advice is given once. #}
   {% set has_flow = report.facts.get("dataflow") %}
   {% set xborder = items | selectattr("id", "equalto", "SUV-PD-006") | selectattr("status.value", "in", ["warn", "fail"]) | list %}
+  {% if items | selectattr("id", "in", mail_auth) | first %}
+  <p class="card muted-note"><b>Область проверки: DNS домена, а не страница сайта.</b> Доступ к сайту не даёт прав менять DNS. Если записи ведёт платформа, передайте ей наблюдения. Доставка письма не испытывалась и зависит также от принимающей системы.</p>
+  {% endif %}
   <div class="card checks">
-    {% for c in items if c.status.value != "ok" %}
+    {% set ordered, policy_unknown = check_rows(items) %}
+    {% for c in ordered %}
+    {% if policy_unknown and c is sameas policy_unknown[0] %}
+    <details class="policy-checks" data-st="unknown"><summary>Не подтверждён текст политики · {{ policy_unknown | length }} {{ policy_unknown | length | plural('проверка', 'проверки', 'проверок') }}</summary>
+      <p class="muted-note">Найдите прямую ссылку на документ, затем сверьте его содержание с формами и сервисами сайта.</p>
+    {% endif %}
     {% set flow_row = c.id == "SUV-PD-010" and has_flow %}
     <div class="check" data-st="{{ c.status.value }}"{% if c.id %} id="{{ c.id }}"{% endif %}>
-      <span class="icon st-{{ c.status.value }}" title="{{ c.status.ru }}"><span>{{ c.status.icon }}</span></span>
-      <h3>{{ c.title }}{% if c.id %} <a class="cid" href="#{{ c.id }}">{{ c.id }}</a>{% endif %} <span class="badge badge-sm st-{{ c.status.value }}"><span>{{ c.status.ru }}</span></span></h3>
-      {% if flow_row %}<p>Страны и сервисы, которым уходят IP и cookies посетителя, — в таблице ниже.</p>
-      {% elif c.details %}<p>{{ c.details | linkify }}{% if c.link | web_url %} <a href="{{ c.link | web_url }}" target="_blank" rel="noopener">открыть</a>{% endif %}</p>{% endif %}
+      <span class="icon st-{{ c.status.value }}" aria-hidden="true"><span>{{ c.status.icon }}</span></span>
+      <h3>{{ proof.title(c) }}{% if c.id %} <a class="cid" href="#{{ c.id }}" aria-label="{{ c.id }}: ссылка на эту проверку">{{ c.id }}</a>{% endif %} <span class="badge badge-sm st-{{ c.status.value }}"><span>{{ c.status.ru }}</span></span></h3>
+      {% if flow_row %}<p>{{ proof.flow_observation(c) }}</p>
+      {% elif c.details %}<p>{{ c.details | linkify }}{{ proof.source_link(c) }}</p>{% endif %}
+      {% if c.id == 'SUV-BLK-002' and c.status.value in ('warn', 'fail') %}<p><b>Граница вывода:</b> совпадение в списке относится к IP-адресу или подсети. Адрес может быть общим для нескольких сайтов. Сама по себе такая запись не доказывает блокировку домена.</p>{% endif %}
       {% if c.accepted %}<p class="accepted">Принято до {{ c.accepted.until | ru_date }} ({{ c.accepted.author }}): {{ c.accepted.reason }}</p>{% endif %}
-      {% if c.recommendation and c.status.value != "ok" and not (flow_row and xborder) and not (dedup_unknown and c.status.value == "unknown") %}<p class="fix">{{ c.recommendation | linkify }}</p>{% endif %}
+      {% if c.recommendation and c.status.value != "ok" and not (flow_row and xborder) and not (dedup_unknown and c.status.value == "unknown") %}{% if c.id in mail_auth %}{% if not c.accepted %}<p class="fix"><a href="#task-mail-policy">К задаче для владельца DNS и администратора почты</a></p>{% endif %}{% else %}<p class="fix">{{ c.recommendation | linkify }}</p>{% endif %}{% endif %}
       {% if c.law %}<p class="law">Основание: {% if c.law_url %}<a href="{{ c.law_url }}" target="_blank" rel="noopener">{{ c.law }}</a>{% else %}{{ c.law }}{% endif %}</p>{% endif %}
-      {% if c.evidence %}<details class="evidence"><summary>Доказательство</summary><dl>{% for e in c.evidence %}<dt>{{ e.what }}</dt><dd>{% if e.value %}<code>{{ e.value }}</code>{% else %}нет{% endif %}</dd>{% endfor %}</dl></details>{% endif %}
+      {% if c.evidence %}<details class="evidence"><summary>Доказательство</summary><dl>{% for e in c.evidence %}<dt>{% if c.id == 'SUV-PD-001' and c.status.value == 'unknown' and e.what == 'Ссылка на политику' %}Найденная ссылка-кандидат{% else %}{{ e.what }}{% endif %}</dt><dd>{% if e.value %}{{ proof.value(e.value) }}{% else %}нет{% endif %}</dd>{% endfor %}</dl></details>{% endif %}
     </div>
+    {% if policy_unknown and c is sameas policy_unknown[-1] %}</details>{% endif %}
     {% endfor %}
     {% set passed = items | selectattr("status.value", "equalto", "ok") | list %}
     {% if passed %}
     <details class="passed" data-st="ok">
-      <summary><span class="st-ok">✓</span> {% if passed | length < items | length %}Ещё {{ passed | length }} {{ passed | length | plural("проверка", "проверки", "проверок") }} — в порядке{% else %}Всё в порядке · проверок: {{ passed | length }}{% endif %}</summary>
+      <summary><span class="st-ok" aria-hidden="true">✓</span> {% if passed | length < items | length %}Ещё {{ passed | length }} {{ passed | length | plural("проверка", "проверки", "проверок") }} — в порядке{% else %}Всё в порядке · проверок: {{ passed | length }}{% endif %}</summary>
       <ul>
-        {% for c in passed %}<li{% if c.id %} id="{{ c.id }}"{% endif %}><b>{{ c.title }}</b> — {{ c.details | linkify }}{% if c.link | web_url %} <a href="{{ c.link | web_url }}" target="_blank" rel="noopener">открыть</a>{% endif %}</li>{% endfor %}
+        {% for c in passed %}<li{% if c.id %} id="{{ c.id }}"{% endif %}><b>{{ proof.title(c) }}</b> — {{ c.details | linkify }}{{ proof.source_link(c) }}</li>{% endfor %}
       </ul>
     </details>
     {% endif %}
@@ -71,28 +54,32 @@
   {% if group.startswith("Персональные") and flow %}
   {% set most = flow | map(attribute="services") | map("length") | max %}
   <div class="card flow">
-    <h3>Куда уходят данные посетителя</h3>
-    <p class="muted-sum">Каждый, кто открывает сайт, передаёт свой IP-адрес и cookies этим сервисам. Страна — юрисдикция владельца сервиса или сети, где стоит сервер. Сюда входят только сервисы, получающие данные посетителей; инфраструктура (DNS, удостоверяющий центр) — в разделе «Все найденные сервисы», поэтому доли здесь и в «Независимости» могут отличаться.</p>
+    <h3>Сторонние сервисы: на чём основан вывод</h3>
+    <p class="muted-sum">Список составлен по коду страниц и журналу запросов. Страна относится к известному сервису или к его сети, а не обязательно к получателю данных. DNS и удостоверяющие центры учтены отдельно, в разделе «Все найденные сервисы».</p>
     {% for row in flow %}
     <div class="flow-row{% if row.foreign %} foreign{% endif %}">
       <span class="flow-name">{{ row.name }}</span>
-      <span class="flow-bar"><i style="width: {{ (row.services | length) * 100 // most }}%"></i></span>
+      <span class="flow-bar" aria-hidden="true"><i style="width: {{ (row.services | length) * 100 // (most or 1) }}%"></i></span>
       <span class="flow-n">{{ row.services | length }}</span>
-      <span class="flow-list">{{ row.services | join(", ") }}</span>
+      <ul class="flow-list">{% for name in row.services %}
+        {% set observations = row.get('observations', []) | selectattr('name', 'equalto', name) | list %}
+        <li><b>{{ name }}</b>{% if observations %} · {% if observations | selectattr('requested', 'sameas', true) | list %}браузер начал запрос{% else %}найдено в коде; запрос не зафиксирован{% endif %}{% if observations | selectattr('kind', 'equalto', 'network') | list %} · страна сети{% elif observations | selectattr('kind', 'equalto', 'catalog') | list %} · страна сервиса по каталогу{% endif %}{% else %} · источник наблюдения не указан{% endif %}</li>
+      {% endfor %}</ul>
     </div>
     {% endfor %}
   </div>
   {% endif %}
   {% if group.startswith("Безопасность") and graph_svg %}
   <div class="card graph-card">
-    <p class="muted-sum">Кто подключает сторонний код: слева сайт, правее — то, что подключили уже чужие скрипты (выделено).</p>
+    <p class="muted-sum">Кто запрашивает сторонние скрипты: линии показывают наблюдаемые связи. Если начало цепочки не видно, известные связи перечислены отдельно.</p>
     {{ graph_svg }}
   </div>
   {% endif %}
   {% if group.startswith("Отключение") and shots.cutoff_before and shots.cutoff_after and report.facts.get("cutoff", {}).get("blocked") %}
   <div class="card cutoff">
-    <figure><img src="{{ shots.cutoff_before }}" alt="Сайт как обычно"><figcaption>Как обычно</figcaption></figure>
-    <figure><img src="{{ shots.cutoff_after }}" alt="Сайт без иностранных сервисов"><figcaption>Без иностранных сервисов</figcaption></figure>
+    <p class="shot-intro"><b>Два снимка одной страницы.</b> Сравните, какие элементы и подписи видны в каждом режиме. Снимок не проверяет нажатия кнопок или отправку форм.</p>
+    {{ proof.shot('before', 'Обычная загрузка', shots.cutoff_before) }}
+    {{ proof.shot('after', 'Выбранные сервисы отключены', shots.cutoff_after) }}
   </div>
   {% endif %}
 {% endmacro %}
@@ -101,57 +88,11 @@
     <span class="meta">
       {{ report.started_at | msk }} · проверка {{ "%.1f" | format(report.duration) }} с
     </span>
+    {% include "_print_choice.j2" %}
   </header>
-  <h1>{{ report.target }}</h1>
+{% include "_report_hero.j2" %}
 
-  <section class="card summary" id="summary">
-    <div class="grades">
-      <div class="g">
-        <div class="grade grade-{{ overall.grade }}{% if overall.label|length > 1 %} grade-partial{% endif %}"{% if overall.label|length > 1 %} title="Оценка неполная: часть проверок не удалась"{% endif %}>{{ overall.label }}</div>
-        <div><div class="g-title">Общая оценка</div><div class="g-sub">{{ overall.score }} из 100 · {{ overall.scope }}</div></div>
-      </div>
-      <div class="g g-secondary">
-        <div class="grade grade-{{ report.grade }} grade-num">{{ report.score }}</div>
-        <div class="g-body"><div class="g-title">Независимость</div><div class="g-sub">из 100 · иностранных сервисов {{ report.foreign_count }}, российских {{ report.domestic_count }}</div>
-      {% if bars %}
-      <div class="bar">
-        {% for b in bars %}<span style="width: {{ b.share }}%; background: {{ b.color }}" title="{{ b.name }} {{ b.share }}%"></span>{% endfor %}
-      </div>
-      <div class="legend">
-        {% for b in bars %}<span><i style="background: {{ b.color }}"></i>{{ b.name }} {{ b.share }}%</span>{% endfor %}
-      </div>
-      {% endif %}
-        </div>
-      </div>
-    </div>
-    {% set n_act = actions | length if actions else 0 %}
-    {% set act_word = n_act | plural("шаг", "шага", "шагов") %}
-    <p class="verdict">
-      {% if n_act %}<b>{{ n_act }} {{ act_word }} в первую очередь</b> — список ниже.{% else %}<b>Серьёзных проблем не найдено.</b>{% endif %}
-    </p>
-    {% if overall.label|length > 1 %}
-    <p class="note warn"><b>Оценка ограничена:</b> часть проверок не удалась (например, сайт закрыт от ботов). Пропущенные проверки перечислены ниже; запустите проверку в режиме браузера, чтобы увидеть их.</p>
-    {% endif %}
-  </section>
-
-  <div class="tiles">
-    {% for tile in tiles %}
-    <a class="tile tone-{{ tile.tone }}" href="{{ tile.href }}"><span class="tile-value{% if not tile.value.isdigit() %} tile-text{% endif %}">{{ tile.value }}</span><span class="tile-label">{{ tile.label }}</span></a>
-    {% endfor %}
-  </div>
-
-  <nav class="toc" aria-label="Разделы отчёта">
-    {% for n in nav %}<a href="{{ n.href }}">{{ n.title }}{% if n.fail %} <b class="c-fail" title="проблемы: {{ n.fail }}">{{ n.fail }}</b>{% endif %}{% if n.warn %} <b class="c-warn" title="требуют внимания: {{ n.warn }}">{{ n.warn }}</b>{% endif %}</a>{% endfor %}
-  </nav>
-  <div class="filters" role="group" aria-label="Фильтр находок по важности">
-    <span class="filters-label">Показать:</span>
-    <input type="radio" name="flt" id="flt-all" checked><label for="flt-all">Все</label>
-    <input type="radio" name="flt" id="flt-attention"><label for="flt-attention">Требуют внимания</label>
-    <input type="radio" name="flt" id="flt-unknown"><label for="flt-unknown">Не проверено</label>
-    <input type="radio" name="flt" id="flt-ok"><label for="flt-ok">В порядке</label>
-    <span class="sep" aria-hidden="true"></span>
-    <input type="checkbox" id="expand-all"><label for="expand-all">Раскрыть всё</label>
-  </div>
+  {{ section_menu(nav) }}
 
   {% if report.plugins %}
   <p class="card plugins-note"><b>Отчёт с плагинами:</b> {% for p in report.plugins %}{{ p.name }} ({{ p.source }}){% if not loop.last %}, {% endif %}{% endfor %}. Их проверки написаны не авторами Suveren и выполнялись на компьютере проверяющего; за их результаты Suveren не отвечает.</p>
@@ -161,36 +102,32 @@
   <h2 id="since">С прошлой проверки</h2>
   <div class="card">
     <p class="muted-note">Сравнение с отчётом от {{ history.since[:16] | replace("T", " ") }} UTC.</p>
-    {% if history.uneven %}<p>Сравнение неравноценное: оценка раньше — {{ history.incomplete[0] | join("; ") or "полная" }}, сейчас — {{ history.incomplete[1] | join("; ") or "полная" }}. Убранное могло быть просто не видно в этот раз.</p>{% endif %}
+    {% if history.identity_uncertain %}<p>Сравнение ограничено: исходная страница не сохранена или скрыта. Изменения не оценивались.</p>{% else %}
+    {% if history.uneven %}<p>Сравнение неравноценное: {% if history.incomplete[0] or history.incomplete[1] %}оценка раньше — {{ history.incomplete[0] | join("; ") or "полная" }}, сейчас — {{ history.incomplete[1] | join("; ") or "полная" }}.{% else %}состав или доступность проверок изменились.{% endif %} Убранное могло быть просто не видно в этот раз.</p>{% endif %}
     {% if history.empty %}<p>Ничего не изменилось.</p>{% else %}<ul>
+      {% for line in history.grade_changes %}<li>• {{ line }}</li>{% endfor %}
       {% for cat, service, foreign in history.removed %}<li>− убран: {{ cat }} — {{ service }}</li>{% endfor %}
       {% for cat, service, foreign in history.added %}<li>+ добавлен: {{ cat }} — {{ service }}{% if foreign %} (иностранный){% endif %}</li>{% endfor %}
-      {% for c in history.checks %}<li>{{ "✓" if c.better else "✗" }} {{ c.title }}: {{ c.before }} → {{ c.after }}</li>{% endfor %}
+      {% for d in history.updated %}<li>• {{ d.category }} — {{ d.service }} ({{ d.details }})</li>{% endfor %}
+      {% for c in history.checks %}<li>{{ "?" if c.coverage_changed else ("✓" if c.better else "✗") }} {{ c.title }}: {{ c.before }} → {{ c.after }}</li>{% endfor %}
       {% for title in history.appeared %}<li>• новая проверка: {{ title }}</li>{% endfor %}
       {% for title in history.vanished %}<li>• проверки больше нет в отчёте: {{ title }}</li>{% endfor %}
     </ul>{% endif %}
+    {% endif %}
   </div>
   {% endif %}
 
-  {% if actions %}
-  <h2 id="todo">Что сделать в первую очередь</h2>
-  <ol class="card actions">
-    {% for a in actions %}
-    <li class="sev-{{ a.severity.label }}"><span>{{ a.action | linkify }}</span><small><span class="badge badge-sm sev-{{ a.severity.label }}"><span>{{ a.severity.ru }}</span></span> {% if a.anchor %}<a href="#{{ a.anchor }}">{{ a.reason }}</a>{% else %}{{ a.reason }}{% endif %}</small></li>
-    {% endfor %}
-  </ol>
-  {% endif %}
+  {% include "_owner_actions.j2" %}
 
   {% if dedup_unknown %}
-  <div class="card note warn">
-    <b>Проверка неполная: {{ unknown_all | length }} {{ unknown_all | length | plural("проверку", "проверки", "проверок") }} выполнить не удалось.</b>
-    {% if unknown_all[0].recommendation %}<p class="fix">{{ unknown_all[0].recommendation | linkify }}</p>{% endif %}
-    <details class="move">
-      <summary>Какие проверки пропущены</summary>
-      <ul>{% for c in unknown_all %}<li>{% if c.id %}<a class="cid" href="#{{ c.id }}">{{ c.id }}</a> {% endif %}{{ c.title }}</li>{% endfor %}</ul>
-    </details>
-  </div>
+  <details class="card move" id="coverage-notes">
+    <summary>Без результата в технической части: {{ unknown_all | length }}</summary>
+    <p>Причина указана в каждом результате. Статус «не ясно» не означает ни нарушения, ни успешной проверки.</p>
+    <ul>{% for c in unknown_all %}<li>{% if c.id %}<a href="#{{ c.id }}">{{ c.title }} · {{ c.id }}</a>{% else %}{{ c.title }}{% endif %}</li>{% endfor %}</ul>
+  </details>
   {% endif %}
+
+  {% if report.checks or report.findings %}{{ report_filters() }}{% endif %}
 
   {% for group, items in report.check_groups if group.startswith("Сценарии") %}
 {{ render_group(group, items, 0) }}
@@ -207,7 +144,7 @@
       <h3>{{ f.title }}</h3>
     </div>
     <p>{{ f.description | linkify }}</p>
-    <p class="fix">{{ f.recommendation | linkify }}</p>
+    <p class="fix"><b>Если выбран перенос:</b> {{ f.recommendation | linkify }}</p>
     {% set m = moves.get(f.category) %}
     {% if m %}
     <details class="move">
@@ -218,16 +155,22 @@
     {% endif %}
   </article>
   {% else %}
-  <p class="empty">Иностранных зависимостей не найдено.</p>
+  {% if report.independence_incomplete %}
+  <p class="empty">По полученным данным иностранные зависимости не подтверждены. Охват неполный.</p>
+  {% else %}
+  <p class="empty">В проверенном объёме иностранные зависимости не выявлены.</p>
+  {% endif %}
   {% endfor %}
 
   {% for group, items in report.check_groups if not group.startswith("Сценарии") %}
 {{ render_group(group, items, loop.index) }}
   {% endfor %}
 
+  {% if fines %}{% include "_report_fines.j2" %}{% endif %}
+
   {% if plan %}
-  <h2 id="plan">План переезда</h2>
-  <p class="muted-note">Сначала — то, что опаснее и проще перенести. Стоимость ориентировочная: цены провайдеров меняются.</p>
+  <h2 id="plan">Варианты миграции по сервисам</h2>
+  <p class="muted-note">План переезда нужен, только если владелец сайта решил сменить сервис. Порядок учитывает риск и сложность; условия и стоимость уточните у провайдера.</p>
   <div class="card table-wrap cards-on-mobile">
     <table>
       <thead><tr><th>#</th><th>Что перенести</th><th>Риск</th><th>Сложность</th><th>Куда</th></tr></thead>
@@ -246,6 +189,7 @@
   </div>
   {% endif %}
 
+  <div class="report-ending">
   <h2 id="services">Все найденные сервисы</h2>
   <div class="card table-wrap cards-on-mobile">
     <table>
@@ -257,7 +201,7 @@
         <tr>
           <td>{{ d.service }}</td>
           <td class="country" data-label="Страна">{% if d.located and d.located != d.country %}сеть: {{ d.country_ru }}<br>сервер: {{ d.located_ru }}{% else %}{{ d.country_ru }}{% endif %}{% if d.note and d.foreign is sameas false %}<br><small>{{ d.note }}</small>{% endif %}</td>
-          <td class="evidence" data-label="Где найдено">{{ d.evidence }}</td>
+          <td class="evidence" data-label="Где найдено">{{ proof.value(d.evidence) }}</td>
           <td data-label="Риск">
             {# The risk the dependency card above gives (lowered when part is in Russia). #}
             {% set sev = risk.get(d.category, d.severity) %}
@@ -276,15 +220,26 @@
 
   {% if report.notes %}
   <h2 id="notes">Замечания</h2>
-  <ul class="card notes">
-    {% for note in report.notes %}<li>{{ note | linkify }}</li>{% endfor %}
+  {% if report.notes | length > 2 %}
+  <ul class="card notes notes-lead" aria-labelledby="notes">
+    {% for note in report.notes[:-2] %}<li>{{ note | linkify }}</li>{% endfor %}
   </ul>
   {% endif %}
-
+  {% endif %}
+  <div class="report-signoff">
+  {% if report.notes %}
+  <ul class="card notes{% if report.notes | length > 2 %} notes-continuation{% endif %}" aria-labelledby="notes">
+    {% for note in report.notes[-2:] %}<li>{{ note | linkify }}</li>{% endfor %}
+  </ul>
+  {% endif %}
   <footer>
     {% if brand %}Отчёт подготовил {% if brand.url %}<a href="{{ brand.url }}">{{ brand.name }}</a>{% else %}{{ brand.name }}{% endif %}. Сделано с помощью Suveren v{{ version }}{% else %}Отчёт создан Suveren v{{ version }}{% endif %}. Проверка пассивная: публичные DNS-записи, WHOIS,
     SSL-сертификат, код главной страницы и открытые реестры. Страна сервиса — юрисдикция компании-владельца;
     {% if report.dependencies | selectattr("located") | list %}где физически стоит сервер — по базе <a href="https://db-ip.com">IP Geolocation by DB-IP</a> (CC BY 4.0).{% endif %}
     Оценка помогает расставить приоритеты и не является юридическим заключением.
   </footer>
+  </div>
+  </div>
+  {% set standalone_brief = false %}
+  {% include "_client_sheet.j2" %}
 {% endblock %}

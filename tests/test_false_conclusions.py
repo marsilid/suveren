@@ -149,7 +149,7 @@ def test_a_blocked_hosting_suffix_does_not_block_its_sites(tmp_path, monkeypatch
     monkeypatch.setenv("SUVEREN_CACHE", str(tmp_path))
     (tmp_path / f"blocklist-{DOMAINS}").write_text("pages.dev\nbad.pages.dev\n", "utf-8")
     for name in IP_LISTS:
-        (tmp_path / f"blocklist-{name}").write_text("", "utf-8")
+        (tmp_path / f"blocklist-{name}").write_text("192.0.2.1\n", "utf-8")
 
     def no_network(request):
         raise AssertionError(f"a real request to {request.url}")

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 
+from suveren.catalog import BY_ID
 from suveren.checks import Check, Status
 from suveren.collect import DNS_SECTIONS
 from suveren.models import UNSEEN_CAP, Report, Severity, grade_for
@@ -47,7 +49,7 @@ def priorities(report: Report) -> list[Action]:
     status = {c.id: c.status for c in report.checks}
     for c in report.checks:
         # An accepted problem (.suveren-ignore) is a decision taken: no action, no points.
-        if c.status in (Status.FAIL, Status.WARN) and c.recommendation and not c.accepted:
+        if c.status in (Status.FAIL, Status.WARN) and not c.accepted:
             severity = Severity.HIGH if c.status is Status.FAIL else Severity.MEDIUM
             if (
                 c.id in SECOND_ORDER
@@ -55,9 +57,8 @@ def priorities(report: Report) -> list[Action]:
                 or _spf_behind_reject(c, status)
             ):
                 severity = Severity.LOW
-            action = Action(
-                severity * 10, severity, first_sentence(c.recommendation), c.title, c.id
-            )
+            recommendation = c.recommendation or f"Сверьте результат проверки «{c.title}»."
+            action = Action(severity * 10, severity, first_sentence(recommendation), c.title, c.id)
             topic = TOPICS.get(c.id) or (c.id[:-1] if c.id.startswith("SUV-MAIL-") else "")
             ranked.append((action, topic or action.action, c.id.startswith("SUV-ATK-")))
     # Several checks say the same thing in different words (the mail verdict, SPF, DMARC
@@ -117,17 +118,15 @@ TOPICS = {
 OVERALL_PENALTY = {Severity.HIGH: 10, Severity.MEDIUM: 3, Severity.LOW: 1, Severity.INFO: 0}
 
 
-# A means "checked and clean". On 98 sites (nightly run, 2026-10-21) 19 of 22 A grades
-# came from sites whose bot wall hid a quarter of the checks: unseen is not clean.
+# A means "checked and clean". A coverage gap is not a detection, but it does not
+# support a full grade either.
 UNCHECKED_CAP = UNSEEN_CAP  # the top of B
 
 
 def overall_score(report: Report) -> int:
     """All sections together: laws, security, mail, blocks and foreign dependencies."""
     score = max(0, 100 - sum(OVERALL_PENALTY[a.severity] for a in priorities(report)))
-    # An unreachable site got A 100/100 in --quick: no page, so no checks to count.
-    capped = unchecked(report) or report.page_unseen or report.dns_unanswered
-    return min(score, UNCHECKED_CAP) if capped else score
+    return min(score, UNCHECKED_CAP) if incomplete(report) else score
 
 
 def overall_grade(report: Report) -> str:
@@ -151,6 +150,9 @@ SCOPE = (
     ("Безопасность", "безопасность"),
     ("Поддомены", "поддомены"),
     ("Отключение", "отключение"),
+    ("Сценарии", "сценарии"),
+    ("Свой сайт", "свой сайт"),
+    ("Проверки из плагинов", "плагины"),
 )
 
 
@@ -160,12 +162,11 @@ def overall_scope(report: Report) -> str:
     # page did not load holds a single "не проверено" line (gosuslugi.ru, PD-000).
     checked = [c for c in report.checks if c.status is not Status.UNKNOWN]
     ran = [word for prefix, word in SCOPE if any(c.group.startswith(prefix) for c in checked)]
-    gap = unchecked(report)
-    note = f"; не удалось проверить {gap[0]} из {gap[1]}, поэтому оценка не выше B" if gap else ""
-    missed = missed_sections(report)
-    if missed:
-        note += "; оценка неполная, не проверены: " + ", ".join(missed)
+    reasons = incomplete(report)
+    note = f"; оценка неполная, не выше B: {'; '.join(reasons)}" if reasons else ""
     if not ran:
+        if reasons:
+            return "учтены доступные данные о зависимостях" + note
         return "проверены только иностранные зависимости" + note
     return "проверено: " + ", ".join(dict.fromkeys([*ran, "зависимости"])) + note
 
@@ -194,6 +195,8 @@ def missed_sections(report: Report) -> list[str]:
     ]
     # The page and the site's DNS feed the dependency scan in every profile, --quick too.
     dns = [DNS_SECTIONS[k] for k in report.dns_unanswered if k in DNS_SECTIONS]
+    if report.browser_incomplete:
+        missed.append("запрошенный сбор в Chromium")
     return ([PAGE_SECTION] if report.page_unseen else []) + dns + missed
 
 
@@ -201,33 +204,29 @@ def incomplete(report: Report) -> list[str]:
     """Why the overall grade is incomplete (empty when it is not)."""
     gap = unchecked(report)
     reasons = [f"не проверены: {', '.join(missed)}"] if (missed := missed_sections(report)) else []
+    if report.unreadable_inner_pages:
+        reasons.append(f"не удалось прочитать внутренние страницы: {report.unreadable_inner_pages}")
+    if report.unknown_jurisdictions:
+        reasons.append(
+            f"зависимости без подтверждённой страны владельца: {report.unknown_jurisdictions}"
+        )
     return reasons + ([f"не удалось проверить {gap[0]} из {gap[1]}"] if gap else [])
 
 
 def unchecked(report: Report) -> tuple[int, int] | None:
-    """(not checked, all) when a quarter or more of the checks could not run: a bot wall
-    or a script-built page hides what was not seen, and the grade looks better than it is.
-    A section that did not run at all ("SUV-WEB-000") stands for every check in it."""
-    from suveren.catalog import BY_ID, CATALOG  # the catalogue imports the checks' modules
+    """Unresolved checks versus reported checks, not inferred rows from a module failure."""
+    checks = [
+        c for c in report.checks
+        if not ((spec := BY_ID.get(c.id)) is not None and spec.diagnostic)
+    ]  # fmt: skip
+    n = sum(c.status is Status.UNKNOWN for c in checks)
+    return (n, len(checks)) if n else None
 
-    n = total = 0
-    for c in report.checks:
-        if c.id.startswith("SUV-ATK-"):
-            continue
-        weight = 1
-        # A plugin's "PLUGIN-ERROR-000" is one check of its own, not a section of ours:
-        # looking it up in the catalogue crashed the report of any scan with a failed plugin.
-        if c.id.endswith("-000") and c.status is Status.UNKNOWN and c.id in BY_ID:
-            # Only the checks of that module: SUV-PD-012 is a separate experiment.
-            prefix, module = c.id[:-3], BY_ID[c.id].module
-            weight = (
-                sum(
-                    1
-                    for s in CATALOG
-                    if s.id.startswith(prefix) and s.id != c.id and s.module == module
-                )
-                or 1
-            )
-        total += weight
-        n += weight if c.status is Status.UNKNOWN else 0
-    return (n, total) if n >= 3 and n * 4 >= total else None
+
+def checks_verdict(statuses: Iterable[Status]) -> Status:
+    """A headline is clean only when at least one check ran and all were conclusive."""
+    seen = set(statuses)
+    return next(
+        (s for s in (Status.FAIL, Status.WARN, Status.UNKNOWN, Status.OK) if s in seen),
+        Status.UNKNOWN,
+    )

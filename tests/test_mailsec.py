@@ -183,7 +183,10 @@ def test_spf_problems():
     assert spf_check(facts(spf=neutral)).status is Status.WARN
     missing = SpfResult(None, 0)
     assert spf_check(facts(spf=missing)).status is Status.WARN
-    assert spf_check(facts(spf=missing, receives_mail=False)).status is Status.FAIL
+    no_mx = spf_check(facts(spf=missing, receives_mail=False))
+    assert no_mx.status is Status.WARN
+    assert "нельзя определить" in no_mx.details
+    assert "CRM" in no_mx.recommendation and "-all" not in no_mx.recommendation
 
 
 # --- verdict --------------------------------------------------------------------------
@@ -213,9 +216,9 @@ def test_domain_without_mail_still_needs_protection():
     silent = facts(receives_mail=False, dmarc=None, dmarc_count=0, spf=SpfResult(None, 0))
     check = verdict(silent)
     assert check.status is Status.FAIL
-    assert "не принимает почту" in check.details
-    assert '"v=spf1 -all"' in check.recommendation
-    assert "p=reject" in dmarc_check(silent).recommendation
+    assert "Используется ли домен для отправки" in check.details
+    assert "-all" not in check.recommendation
+    assert "Сначала проверьте исходящую почту" in dmarc_check(silent).recommendation
     # DKIM and MTA-STS make no sense without incoming mail.
     titles = [c.title for c in evaluate(facts(receives_mail=False))]
     assert not any("DKIM" in t or "MTA-STS" in t for t in titles)
@@ -238,7 +241,7 @@ def test_domain_without_mx_that_sends_mail_is_not_told_to_forbid_it(record):
     )
     check = verdict(sender)
     assert check.status is Status.FAIL
-    assert "судя по SPF, отправляет" in check.details
+    assert "SPF указывает возможных отправителей" in check.details
     assert "-all" not in check.recommendation and "p=none" in check.recommendation
     assert "p=none" in dmarc_check(sender).recommendation
 
@@ -247,7 +250,7 @@ def test_spf_that_only_forbids_does_not_make_a_sender():
     closed = facts(
         receives_mail=False, dmarc=None, dmarc_count=0, spf=SpfResult(parse_spf("v=spf1 -all"), 1)
     )
-    assert '"v=spf1 -all"' in verdict(closed).recommendation
+    assert "Сначала проверьте исходящую почту" in verdict(closed).recommendation
 
 
 # --- collection -----------------------------------------------------------------------
@@ -377,9 +380,9 @@ def test_same_advice_is_listed_once():
 
     report = Report(target="example.ru")
     report.checks = evaluate(facts(dmarc=None, dmarc_count=0))
-    actions = [a.action for a in priorities(report)]
-    assert len(actions) == len(set(actions))
-    assert any("_dmarc.example.ru" in a for a in actions)
+    actions = priorities(report)
+    assert len(actions) == 1 and actions[0].anchor == "SUV-MAIL-001"
+    assert "проверьте исходящую почту" in actions[0].action
 
 
 def test_spf_includes_name_real_services():
@@ -419,14 +422,15 @@ def test_collect_mail_keeps_mx_hosts_by_priority():
     assert m.mx_hosts == ["aspmx.l.google.com", "alt1.aspmx.l.google.com"]
 
 
-def test_a_domain_without_mail_gets_reject_at_once():
+def test_missing_inbound_mx_and_spf_cannot_authorise_blocking_outbound_mail():
     from suveren.mailsec import dmarc_check
 
     missing = SpfResult(None, 0, 0, None)
     spf = spf_check(facts(spf=missing, receives_mail=False))
-    assert "в спам" not in spf.details and "любой сервер" in spf.details
+    assert "нельзя определить" in spf.details and "CRM" in spf.recommendation
+    assert "-all" not in spf.recommendation
     dmarc = dmarc_check(facts(spf=missing, receives_mail=False, dmarc=None, dmarc_count=0))
-    assert "p=reject" in dmarc.recommendation and "p=none" not in dmarc.recommendation
+    assert "p=none" in dmarc.recommendation and "Сначала проверьте" in dmarc.recommendation
     sending = dmarc_check(facts(dmarc=None, dmarc_count=0))
     assert "p=none" in sending.recommendation  # a domain with mail starts by watching
 
@@ -1008,3 +1012,22 @@ def test_dkim_testing_mode_alone_warns():
         _dkim({"mail": [f"v=DKIM1; t=y; p={key}"], "dkim": [f"v=DKIM1; t=s; p={key}"]})
     )
     assert mixed.status is Status.OK and "В тестовом режиме (t=y): mail" in mixed.details
+
+
+@pytest.mark.parametrize("record", ["v=DMARC1; p=none", "v=DMARC1; p=quarantine"])
+def test_already_configured_dmarc_checks_senders_before_stricter_policy(record):
+    m = facts(
+        receives_mail=False,
+        dmarc=parse_dmarc(record),
+        dmarc_count=1,
+        spf=SpfResult(None, 0),
+    )
+    advice = dmarc_check(m).recommendation
+    assert advice.startswith("Сначала проверьте исходящую почту")
+    assert "и только затем" in advice and "p=reject" in advice
+
+
+def test_no_mx_does_not_suggest_a_local_address_for_dmarc_reports():
+    m = facts(receives_mail=False, dmarc=None, dmarc_count=0, spf=SpfResult(None, 0))
+    assert "адрес, который действительно может получать отчёты" in dmarc_check(m).recommendation
+    assert "mailto:" not in verdict(m).recommendation

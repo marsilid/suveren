@@ -15,7 +15,7 @@ import tempfile
 import time
 import webbrowser
 from collections import Counter
-from collections.abc import Coroutine
+from collections.abc import Coroutine, Iterator
 from dataclasses import dataclass
 from datetime import date, datetime
 from enum import Enum
@@ -30,9 +30,9 @@ from rich.text import Text
 
 from suveren import __version__, clirus, geoip, ownership, trace, unknown
 from suveren.advice import (
+    checks_verdict,
     grade_label,
     incomplete,
-    missed_sections,
     overall_grade,
     overall_score,
 )
@@ -52,11 +52,10 @@ from suveren.catalog import markdown as catalog_markdown
 from suveren.checks import GROUP_152, GROUP_BLOCK, Check, Status
 from suveren.collect import make_client
 from suveren.company import run_company
-from suveren.crawl import DEFAULT_PAGES
 from suveren.dnsutil import create_resolver
 from suveren.doctor import run_doctor
 from suveren.docx import write_docx
-from suveren.errors import TIMEOUTS, InvalidTargetError, ModuleError, SuverenError
+from suveren.errors import TIMEOUTS, InvalidTargetError, SuverenError, describe
 from suveren.formleaks import NOTE as FORM_LEAKS_NOTE
 from suveren.formleaks import own_phone
 from suveren.history import NotAReport, load_report, same_site
@@ -64,29 +63,39 @@ from suveren.history import compare as compare_reports
 from suveren.ignore import IgnoreEntry
 from suveren.ignore import apply as apply_ignore
 from suveren.ignore import load as load_ignore
-from suveren.menu import run_menu
+from suveren.menu import run_menu, safe_name
 from suveren.models import Report
 from suveren.net import proxy_note
 from suveren.plan import PROFILE_HELP, Profile, ScanPlan, make_plan
 from suveren.plugins import load as load_plugin
+from suveren.privacy import public_page_identity, redact_reference, redact_text
 from suveren.proxy import set_proxy
 from suveren.proxy import unreachable as proxy_unreachable
 from suveren.proxy import warning as proxy_warning
 from suveren.render import print_pdf
 from suveren.report import (
     json_text,
+    public_company_report,
     write_batch_html,
     write_company,
     write_html,
     write_json,
     write_summary,
 )
+from suveren.report_overview import batch_top_risks
 from suveren.sanctions import SOURCE_TITLES, load_index
 from suveren.sanctions import SOURCES as SANCTION_SOURCES
 from suveren.sarif import sarif_text
 from suveren.scan import gather_limited, run_scan
 from suveren.services import ALL_SERVICES
-from suveren.utils import country_name, normalize_domain, plural, reports_dir, target_path
+from suveren.utils import (
+    country_name,
+    list_value,
+    normalize_domain,
+    parse_target,
+    plural,
+    reports_dir,
+)
 from suveren.view import (
     ACCENT,
     DIM,
@@ -119,7 +128,7 @@ app = typer.Typer(
 )
 # No automatic highlighting: it colours every number ("152-ФЗ", dates) at random.
 DEFAULT_REPORTS = reports_dir()  # reports/, or the current folder if it is reports
-console = Console(record=True, highlight=False)
+console = Console(highlight=False)
 errors_console = Console(stderr=True, highlight=False)
 GRADE_ORDER = ("A", "B", "C", "D", "F")
 SITE_DEADLINE = 300  # seconds per site in batch
@@ -195,14 +204,27 @@ def _brand(name: str | None, logo: Path | None, url: str | None) -> Brand | None
         raise _fail(str(exc)) from exc
 
 
-def _pdf(html_path: Path, pdf_path: Path, *, spin: bool = True) -> bool:
+def _pdf(
+    html_path: Path, pdf_path: Path, *, spin: bool = True, display: Console | None = None
+) -> bool:
     try:
-        with _spinner("[grey50]Печатаю PDF…[/]") if spin else contextlib.nullcontext():
+        spinner = _spinner("[grey50]Печатаю PDF…[/]", display) if spin else contextlib.nullcontext()
+        with spinner:
             asyncio.run(print_pdf(html_path, pdf_path))
-    except SuverenError as exc:
-        console.print(f"  [#e6b450]![/] PDF не создан: {esc(exc)}")
+    except (SuverenError, OSError) as exc:
+        errors_console.print(f"  [#e5534b]✗[/] PDF не создан: {esc(redact_text(str(exc)))}")
         return False
     return True
+
+
+@contextlib.contextmanager
+def _html_for_output(html_path: Path | None, pdf: Path | None) -> Iterator[Path | None]:
+    """The HTML used only for printing must not share a name with another command."""
+    if html_path is not None or pdf is None:
+        yield html_path
+        return
+    with tempfile.TemporaryDirectory(prefix="suveren-report-") as temporary:
+        yield Path(temporary) / "report.html"
 
 
 class FailOn(str, Enum):
@@ -225,7 +247,8 @@ def failing_checks(report: Report, fail_on: FailOn | None) -> list[Check]:
 T = TypeVar("T")
 
 EXIT_CODES = (
-    "Коды выхода: 0 — всё в порядке; 1 — сбой проверки или не проверен сайт из списка; "
+    "Коды выхода: 0 — отчёт сформирован и заданные пороги пройдены; "
+    "1 — сбой проверки или не проверен сайт из списка; "
     "2 — неверные аргументы или файл; 3 — оценка хуже --fail-under; 4 — есть проверки по "
     "--fail-on; 5 — audit нашёл противоречия; 6 — пороги заданы, но оценка неполная "
     "(--allow-incomplete отключает)."
@@ -247,8 +270,11 @@ def ci_exit(
     """
     if threshold is None and fail_on is None:
         return 0
+    if not reports:
+        errors_console.print("[bold #e6b450]! Нет отчётов, чтобы проверить пороги.[/]")
+        return 6
     code = 0
-    if threshold is not None and reports:
+    if threshold is not None:
         worst = max(reports, key=lambda r: GRADE_ORDER.index(overall_grade(r)))
         grade = overall_grade(worst)
         if GRADE_ORDER.index(grade) > GRADE_ORDER.index(threshold):
@@ -295,15 +321,14 @@ def main(
     ] = False,
 ) -> None:
     """Подробнее о команде: `suveren КОМАНДА --help`."""
-    console.quiet = False  # scan -q sets it for its own run only
+    console.quiet = False  # batch -q sets it for its own run only
     trace.disable()  # --verbose is per command too
-    console.stderr = False  # and `--json -` moves the view to stderr for its own run
 
 
 def _fail(message: str, code: int = 2) -> typer.Exit:
     # Errors go to stderr always: under -q a bad --checks used to land on stdout, since
     # it was refused before -q took effect.
-    errors_console.print(f"[bold #e5534b]✗[/] {esc(message)}")
+    errors_console.print(f"[bold #e5534b]✗[/] {esc(redact_text(message))}")
     return typer.Exit(code)
 
 
@@ -383,7 +408,7 @@ def dkim_selectors(given: list[str]) -> list[str]:
         labels = name.split(".")
         if not name or not all(_SELECTOR.match(x) for x in labels) or "_domainkey" in name:
             raise ValueError(
-                f"--dkim-selector {raw!r}: нужен селектор из заголовка DKIM-Signature (s=), "
+                "--dkim-selector: нужен селектор из заголовка DKIM-Signature (s=), "
                 "например ew или mail2024, без ._domainkey и домена"
             )
         if name not in out:
@@ -416,12 +441,15 @@ def _trace(on: bool) -> None:
         trace.disable()
 
 
-def _spinner(text: str) -> contextlib.AbstractContextManager[object]:
+def _spinner(
+    text: str, display: Console | None = None
+) -> contextlib.AbstractContextManager[object]:
     """A live spinner in a real terminal; nothing when output is redirected, so logs and
     --export-svg don't fill up with animation frames, and nothing under --verbose, whose
     lines it would overdraw."""
-    if console.is_terminal and not trace.enabled():
-        return console.status(text, spinner="dots")
+    display = console if display is None else display
+    if not display.quiet and display.is_terminal and not trace.enabled():
+        return display.status(text, spinner="dots")
     return contextlib.nullcontext()
 
 
@@ -441,11 +469,12 @@ class StageLog:
     """Prints each finished scan stage with its duration under a live spinner, and the
     total when the block ends."""
 
-    def __init__(self, *, spinner: bool = True) -> None:
+    def __init__(self, display: Console, *, spinner: bool = True) -> None:
         # No spinner when the screen is exported (--export-svg): its frames get recorded.
+        self.console = display
         self.status = (
-            console.status("", spinner="dots", spinner_style=ACCENT)
-            if spinner and console.is_terminal and not trace.enabled()
+            display.status("", spinner="dots", spinner_style=ACCENT)
+            if spinner and not display.quiet and display.is_terminal and not trace.enabled()
             else None
         )
         self.started = time.monotonic()
@@ -459,14 +488,14 @@ class StageLog:
         if self.status is not None:
             self.status.__exit__(*exc)  # type: ignore[arg-type]
         if exc[0] is None:
-            console.print(f"  [grey50]готово за {time.monotonic() - self.started:.0f} с[/]")
+            self.console.print(f"  [grey50]готово за {time.monotonic() - self.started:.0f} с[/]")
 
     def __call__(self, stage: str, seconds: float | None) -> None:
         if seconds is None:
             if self.status is not None:
                 self.status.update(f"[grey50]{stage}…[/]")
         else:
-            console.print(f"  [#7fb069]✓[/]  {stage:<46} [grey50]{seconds:5.1f} с[/]")
+            self.console.print(f"  [#7fb069]✓[/]  {stage:<46} [grey50]{seconds:5.1f} с[/]")
 
 
 # --- scan -----------------------------------------------------------------------------
@@ -501,7 +530,7 @@ def scan(
         ),
     ] = False,
     pages: Annotated[
-        int,
+        int | None,
         typer.Option(
             "--pages",
             "-p",
@@ -510,7 +539,7 @@ def scan(
             help="Сколько внутренних страниц проверить помимо главной (0 — только главную).",
             rich_help_panel="Что проверять",
         ),
-    ] = DEFAULT_PAGES,
+    ] = None,
     quick: Annotated[
         bool,
         typer.Option(
@@ -546,9 +575,8 @@ def scan(
         bool,
         typer.Option(
             "--form-leaks",
-            help="Эксперимент: ввести тестовые данные в формы сайта (без отправки) и "
-            "проверить, не уходят ли они сторонним сервисам. Только для своих сайтов или "
-            "с согласия владельца; нужен playwright.",
+            help="Эксперимент: заполнить поля тестовыми данными, не отправляя форму. "
+            "Только на подтверждённом HTTPS-адресе своего сайта; нужен playwright.",
             rich_help_panel="Что проверять",
         ),
     ] = False,
@@ -557,8 +585,8 @@ def scan(
         typer.Option(
             "--own-site",
             help="Режим «свой сайт»: после подтверждения владения (TXT-запись или файл, "
-            "см. suveren verify) ещё служебные файлы .git и .env, слабые шифры TLS, STARTTLS "
-            "почтовых серверов; разрешает --form-leaks. Только один сайт.",
+            "см. suveren verify) ещё служебные файлы и TLS на подтверждённом адресе. "
+            "Разрешает --form-leaks. Только один сайт.",
             rich_help_panel="Что проверять",
         ),
     ] = False,
@@ -738,7 +766,7 @@ def scan(
         Path | None,
         typer.Option(
             "--summary",
-            help="Сохранить сводку на одну страницу для руководителя: оценка, главные риски, "
+            help="Сохранить краткую сводку для руководителя: оценка, главные риски, "
             "штрафы, что сделать (HTML).",
             rich_help_panel="Отчёты",
         ),
@@ -747,12 +775,21 @@ def scan(
     verbose: VerboseOpt = False,
 ) -> None:
     """Проверить сайт: иностранные сервисы, 152-ФЗ и блокировки РКН."""
+    # Per invocation, including the interactive menu. Only this scan records anything,
+    # and routing applies to preflight messages as well as the completed report.
+    display = Console(
+        file=io.StringIO() if quiet and export_svg is not None else None,
+        quiet=quiet and export_svg is None,
+        record=export_svg is not None,
+        stderr=STDOUT in (json_path, sarif_path),
+        highlight=False,
+    )
     _trace(verbose)
     _use_proxy(proxy)
     brand = _brand(brand_name, brand_logo, brand_url)
     try:
-        host = normalize_domain(target)
-        start_path = target_path(target)
+        start = parse_target(target)
+        host, start_path = start.host, start.path
         threshold = _validate_grade(fail_under)
         if form_phone is not None and not form_leaks:
             raise SuverenError("--form-phone работает только вместе с --form-leaks")
@@ -762,20 +799,15 @@ def scan(
             raise SuverenError("-o -: HTML-отчёт в stdout не выводится, укажите файл")
         if json_path == STDOUT and sarif_path == STDOUT:
             raise SuverenError("в stdout можно вывести одно: --json - или --sarif -")
-        if own_site:
-            proof = asyncio.run(_prove_ownership(host, timeout))
-            if not proof.ok:
-                raise SuverenError(
-                    f"--own-site: владение {host} не подтверждено ({proof.how}).\n"
-                    + ownership.instructions(host)
-                )
-            console.print(f"  [grey50]Владение подтверждено: {esc(proof.how)}[/]")
         # Read before the scan: a wrong file said so only after minutes of work.
         previous = load_report(since) if since is not None else None
         accepted = load_ignore(ignore_file)
         if previous is not None and previous["target"] != host:
-            raise SuverenError(
-                f"--since: отчёт другого сайта ({previous['target']}), а проверяется {host}"
+            raise SuverenError(f"--since: отчёт другого сайта, а проверяется {host}")
+        if previous is not None:
+            same_site(
+                previous,
+                {"target": host, "requested_page": public_page_identity(start.path, start.scheme)},
             )
         plan = make_plan(
             Profile.quick if quick else profile,
@@ -797,6 +829,14 @@ def scan(
                 if off
             },
         )
+        if own_site:
+            proof = asyncio.run(_prove_ownership(host, timeout))
+            if not proof.ok:
+                raise SuverenError(
+                    f"--own-site: владение {host} не подтверждено ({proof.how}).\n"
+                    + ownership.instructions(host)
+                )
+            display.print(f"  [grey50]Владение подтверждено: {esc(redact_text(proof.how))}[/]")
     except (SuverenError, SelectionError, ValueError) as exc:
         raise _fail(str(exc)) from exc
     try:
@@ -804,21 +844,27 @@ def scan(
     except SuverenError as exc:
         raise _fail(str(exc)) from exc
 
-    # Errors still reach stderr through _fail; only the report view is silenced.
-    console.quiet = quiet
-    # With the data on stdout the view goes to stderr, so `--json - | jq` gets JSON only.
-    console.stderr = STDOUT in (json_path, sarif_path)
     meta = plan_label(plan, "quick" if quick else profile.value)
     if plugins:
         meta += " · плагины: " + ", ".join(p.name for p in plugins)
     if checks:
         meta += f" · проверки: {checks}"
-    console.print(header(__version__, host + (start_path if start_path != "/" else ""), meta))
-    console.print()
+    safe_path = redact_reference(start_path)
+    display.print(
+        header(__version__, host + (safe_path if safe_path != "/" else ""), redact_text(meta))
+    )
+    display.print()
     if "formleaks" in plan.modules:
-        console.print(f"[{DIM}]{FORM_LEAKS_NOTE}[/]\n")
+        if phone is None:
+            display.print(f"[{DIM}]{FORM_LEAKS_NOTE}[/]\n")
+        else:
+            errors_console.print(
+                "[yellow]Эксперимент с формами: используется указанный вами номер, а остальные "
+                "данные тестовые. Формы не отправляются, но сайт и его виджеты могут получить "
+                "номер. В отчёте номер не сохраняется.[/]"
+            )
     try:
-        with StageLog(spinner=export_svg is None) as log:
+        with StageLog(display, spinner=export_svg is None) as log:
             report = asyncio.run(
                 _within(
                     max_time,
@@ -829,9 +875,11 @@ def scan(
                         refresh=refresh,
                         progress=log,
                         plugins=plugins,
+                        authorized_host=host if own_site else None,
                         form_phone=phone,
                         dkim_selectors=selectors,
                         start_path=start_path,
+                        start_scheme=start.scheme,
                         **plan.kwargs(),
                     ),
                 )
@@ -840,36 +888,37 @@ def scan(
         raise _fail(str(exc), code=1) from exc
 
     report.notes += apply_ignore(report.checks, accepted, host, date.today())
-    console.print()
+    display.print()
     if previous is not None:
         report.history = compare_reports(previous, report.to_dict())
-    print_scan(console, report, details=details)
-    if report.history is not None:
-        section(console, "С прошлой проверки")
-        print_changes(console, report.history)
+    public = report.for_export()
+    print_scan(display, public, details=details)
+    if public.history is not None:
+        section(display, "С прошлой проверки")
+        print_changes(display, public.history)
 
     files: list[tuple[str, Path]] = []
+    pdf_failed = False
+    permanent_html = (
+        None if no_report else output or reports_dir() / f"{safe_name(host)}-{_stamp()}.html"
+    )
     try:
-        if not no_report or pdf is not None:
-            if no_report:  # only needed to print the PDF: never touch the user's --output
-                html_path = Path(tempfile.gettempdir()) / f"suveren-{host}-{_stamp()}.html"
-            else:
-                html_path = output or reports_dir() / f"{host}-{_stamp()}.html"
-            write_html(report, html_path, brand)
-            if not no_report:
-                files.append(("отчёт", html_path))
-            # A recorded session (--export-svg) must not keep the spinner's frames.
-            if pdf is not None and _pdf(html_path, pdf, spin=export_svg is None):
-                files.append(("pdf", pdf))
-            if no_report:
-                html_path.unlink(missing_ok=True)  # only needed to print the PDF
-            elif open_report:
-                _open(html_path)
+        with _html_for_output(permanent_html, pdf) as html_path:
+            if html_path is not None:
+                write_html(report, html_path, brand)
+                if permanent_html is not None:
+                    files.append(("отчёт", permanent_html))
+                if pdf is not None:
+                    pdf_failed = not _pdf(html_path, pdf, spin=export_svg is None, display=display)
+                    if not pdf_failed:
+                        files.append(("pdf", pdf))
+        if permanent_html is not None and open_report:
+            _open(permanent_html)
         if summary is not None:
             write_summary(report, summary, brand)
             files.append(("сводка", summary))
         if docx_path is not None:
-            write_docx(report, docx_path)
+            write_docx(public, docx_path)
             files.append(("docx", docx_path))
         if json_path is not None:
             _emit(json_path, json_text(report))
@@ -877,14 +926,16 @@ def scan(
         if sarif_path is not None:
             _emit(sarif_path, sarif_text(report))
             files.append(("sarif", sarif_path))
+        print_footer(display, public, files)
+        if export_svg is not None:
+            export_svg.parent.mkdir(parents=True, exist_ok=True)
+            display.save_svg(str(export_svg), title=f"suveren scan {host}")
     except OSError as exc:  # a folder that can't be created: a message, not a traceback
         raise _fail(f"не удалось записать файл: {exc}", code=1) from exc
-    print_footer(console, report, files)
-    if export_svg is not None:
-        export_svg.parent.mkdir(parents=True, exist_ok=True)
-        console.save_svg(str(export_svg), title=f"suveren scan {host}")
 
     code = ci_exit([report], threshold, fail_on, allow_incomplete=allow_incomplete)
+    if pdf_failed:
+        raise typer.Exit(1)
     if code:
         raise typer.Exit(code)
 
@@ -899,11 +950,11 @@ def read_targets(path: Path) -> tuple[list[str], list[str]]:
     hosts: list[str] = []
     skipped: list[str] = []
     for number, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1):
-        value = line.split("#", 1)[0].strip()
+        value = list_value(line)
         if not value:
             continue
         try:
-            host = normalize_domain(value)
+            host = parse_target(value, domain_only=True).host
         except InvalidTargetError as exc:
             skipped.append(f"строка {number}: {exc}")
             continue
@@ -925,12 +976,17 @@ def batch_row(report: Report) -> dict[str, object]:
         "pd_fail": count(GROUP_152, Status.FAIL),
         "pd_warn": count(GROUP_152, Status.WARN),
         "blocked": count(GROUP_BLOCK, Status.FAIL) > 0,
-        "top_risks": "; ".join(f.title for f in report.sorted_findings()[:3]),
+        "top_risks": "; ".join(batch_top_risks(report)),
         # New columns go last: summary.csv may be read by position.
         "fines_max": report.fines.total(),
         "overall_grade": overall_grade(report),
         "overall_score": overall_score(report),
         "overall_incomplete": "; ".join(incomplete(report)),
+        "pd_unknown": count(GROUP_152, Status.UNKNOWN),
+        "pd_status": checks_verdict(c.status for c in report.checks if c.group == GROUP_152).value,
+        "blocklist_status": checks_verdict(
+            c.status for c in report.checks if c.group == GROUP_BLOCK
+        ).value,
     }
 
 
@@ -961,7 +1017,7 @@ def batch(
         typer.Option("--browser", "-b", help="Открывать сайты в браузере (точнее, но дольше)."),
     ] = False,
     pages: Annotated[
-        int,
+        int | None,
         typer.Option(
             "--pages",
             "-p",
@@ -969,7 +1025,7 @@ def batch(
             max=30,
             help="Сколько внутренних страниц проверить помимо главной (0 — только главную).",
         ),
-    ] = DEFAULT_PAGES,
+    ] = None,
     timeout: Annotated[
         float,
         typer.Option("--timeout", "-t", min=1.0, help="Таймаут одного сетевого запроса, секунды."),
@@ -1103,8 +1159,9 @@ async def _scan_list(
         try:
             async with make_client(30.0) as client:
                 await ensure_lists(client, refresh=refresh)
-        except ModuleError as exc:
-            console.print(f"[yellow]Реестр блокировок недоступен: {esc(exc)}.[/]")
+        except Exception as exc:
+            # A list fetch that crashed must not take the whole batch down either.
+            console.print(f"[yellow]Реестр блокировок недоступен: {esc(describe(exc))}.[/]")
     return await gather_limited([functools.partial(_scan_one, h, site) for h in hosts], jobs)
 
 
@@ -1121,15 +1178,17 @@ async def _scan_one(host: str, site: _BatchSite) -> BatchResult:
             ),
             site.max_time,
         )
+        report.notes += apply_ignore(report.checks, site.accepted, host, date.today())
+        write_html(report, site.folder / f"{host}.html", site.brand)
+        write_json(report, site.folder / f"{host}.json")
+        console.print(_batch_line(host, report))
+        return host, report, None
     except (SuverenError, *TIMEOUTS) as exc:
         reason = str(exc) or f"не уложилась в {site.max_time} с (--max-time)"
-        site.warn.print(f"  [#e5534b]✗[/] {esc(host):<32} [grey50]{esc(reason)}[/]")
-        return host, None, reason
-    report.notes += apply_ignore(report.checks, site.accepted, host, date.today())
-    write_html(report, site.folder / f"{host}.html", site.brand)
-    write_json(report, site.folder / f"{host}.json")
-    console.print(_batch_line(host, report))
-    return host, report, None
+    except Exception as exc:  # one site's crash must not take the whole batch down
+        reason = describe(exc)
+    site.warn.print(f"  [#e5534b]✗[/] {esc(host):<32} [grey50]{esc(reason)}[/]")
+    return host, None, reason
 
 
 def _batch_line(host: str, report: Report) -> Text:
@@ -1143,7 +1202,7 @@ def _batch_line(host: str, report: Report) -> Text:
     line.append_text(score_bar(report.score, report.grade, width=12))
     line.append(f" {report.score:>3}", style="bold")
     # The line is near 80 columns already: what was missed is in the table and CSV.
-    if missed_sections(report):
+    if incomplete(report):
         line.append("  неполная", style="grey50")
     return line
 
@@ -1181,13 +1240,14 @@ def _print_batch_total(
     csv_path: Path,
     jsonl_path: Path,
 ) -> None:
-    grades = Counter(overall_grade(r) for r in reports)
+    grades = Counter(grade_label(r) for r in reports)
     section(console, "Итого")
     line = Text("  ")
     for g in GRADE_ORDER:
-        if grades[g]:
-            line.append(f" {g} ", style=GRADE_STYLE[g])
-            line.append(f" {grades[g]}   ")
+        for label in (g, f"{g}?"):
+            if grades[label]:
+                line.append(f" {label} ", style=GRADE_STYLE[g])
+                line.append(f" {grades[label]}   ")
     console.print(line)
     if failed:
         console.print(f"  [#e5534b]Не проверены: {len(failed)}[/]")
@@ -1208,17 +1268,21 @@ def diff(
     """Сравнить два отчёта: что удалось заменить, а что добавилось."""
     try:
         a, b = load_report(old), load_report(new)
-        same_site(a, b)
+        changes = compare_reports(a, b)
     except SuverenError as exc:
         raise _fail(str(exc)) from exc
 
+    if changes.identity_uncertain:
+        print_changes(console, changes)
+        return
+    target_label = esc(redact_text(str(b["target"])))
     console.print(
-        f"\n[bold]{b.get('target', '?')}[/]: общая оценка {a.get('overall_grade', '?')} → "
+        f"\n[bold]{target_label}[/]: общая оценка {a.get('overall_grade', '?')} → "
         f"{b.get('overall_grade', '?')}, {a.get('overall_score', '?')} → "
         f"{b.get('overall_score', '?')} из 100; независимость {a.get('grade')} → "
         f"{b.get('grade')}, {a.get('score')} → {b.get('score')}\n"
     )
-    print_changes(console, compare_reports(a, b))
+    print_changes(console, changes, show_grades=False)
 
 
 # --- audit ----------------------------------------------------------------------------
@@ -1320,7 +1384,7 @@ def list_checks(
         bool, typer.Option("--markdown", help="Вывести документацию в Markdown (docs/checks.md).")
     ] = False,
 ) -> None:
-    """Показать все проверки: ID, раздел, теги. Их можно выбрать в scan --checks."""
+    """Показать проверки и их модули. Для scan доступны проверки сайта."""
     if as_markdown:
         sys.stdout.write(catalog_markdown() + "\n")
         return
@@ -1377,7 +1441,10 @@ def watch(
         str, typer.Option("--every", help="Как часто: 24h, 12h, 2d (не чаще раза в час).")
     ] = "24h",
     once: Annotated[
-        bool, typer.Option("--once", help="Один круг и выход (для cron и планировщика).")
+        bool, typer.Option("--once", help="Один круг и выход (для cron; код 1 при ошибке).")
+    ] = False,
+    strict: Annotated[
+        bool, typer.Option("--strict", help="С --once: код 1 и при пропущенной строке списка.")
     ] = False,
     state: Annotated[
         Path, typer.Option("--state", help="Папка с отчётами и журналом изменений.")
@@ -1410,11 +1477,14 @@ def watch(
     from suveren.watch import (
         changes_message,
         describe,
+        has_changes,
         parse_interval,
         send_telegram,
         watch_round,
     )
 
+    if strict and not once:
+        raise _fail("--strict работает только вместе с --once")
     if bool(telegram_token) != bool(telegram_chat):
         raise _fail("для Telegram нужны оба: --telegram-token и --telegram-chat")
 
@@ -1423,31 +1493,42 @@ def watch(
         hosts, skipped = read_targets(file)
     except (OSError, SuverenError) as exc:
         raise _fail(str(exc)) from exc
-    if not hosts:
-        raise _fail("в файле нет доменов")
     for skip in skipped:
         console.print(f"  [#e6b450]![/] пропущена {esc(skip)}")
+    if not hosts:
+        raise _fail("в файле нет доменов")
     plan = make_plan(Profile.standard)
 
     async def scan_one(host: str) -> Report:
-        return await run_scan(host, timeout=timeout, **plan.kwargs())
+        return await _within(SITE_DEADLINE, run_scan(host, timeout=timeout, **plan.kwargs()))
 
     while True:
         console.print(
             f"[grey50]Круг проверки: {len(hosts)} сайтов, {datetime.now():%d.%m %H:%M}[/]"
         )
-        results = asyncio.run(watch_round(hosts, state, scan_one))
+        try:
+            results = asyncio.run(watch_round(hosts, state, scan_one))
+        except SuverenError as exc:
+            raise _fail(str(exc), code=1) from exc
+        failed = (strict and bool(skipped)) or any(r.error for r in results)
         for r in results:
+            if r.note:
+                console.print(f"  [#e6b450]![/] {esc(r.host)}: {esc(r.note)}")
             if r.error:
                 console.print(f"  [#e5534b]✗[/] {esc(r.host)}: {esc(r.error)}")
             elif r.changes is None:
                 console.print(f"  [grey50]•[/] {esc(r.host)}: первая проверка, сравнивать не с чем")
-            elif r.changes.empty:
+            elif not has_changes(r.changes) and not r.incomplete:
                 console.print(f"  [#7fb069]✓[/] {esc(r.host)}: без изменений")
-            else:
+            elif has_changes(r.changes):
                 console.print(f"  [#e6b450]![/] {esc(r.host)}: изменения")
                 for line in describe(r.changes):
                     console.print(f"      {esc(line)}")
+                continue  # describe already shows incomplete coverage
+            if not r.error and r.incomplete:
+                console.print(
+                    f"  [#e6b450]?[/] {esc(r.host)}: {'; '.join(esc(s) for s in r.incomplete)}"
+                )
         message = changes_message(results)
         if message and telegram_token and telegram_chat:
             try:
@@ -1455,8 +1536,9 @@ def watch(
                 console.print("  [grey50]Изменения отправлены в Telegram.[/]")
             except SuverenError as exc:
                 console.print(f"  [#e6b450]![/] {esc(exc)}")
+                failed = True
         if once:
-            return
+            raise typer.Exit(1 if failed else 0)
         console.print(f"[grey50]Следующий круг через {interval / 3600:.0f} ч (Ctrl+C — выход).[/]")
         try:
             time.sleep(interval)
@@ -1496,6 +1578,12 @@ def research(
         bool,
         typer.Option("--summary-only", help="Не проверять, только пересобрать сводку из raw/."),
     ] = False,
+    strict: Annotated[
+        bool,
+        typer.Option(
+            "--strict", help="Код 1, если хоть одна строка пропущена или сайт не проверен."
+        ),
+    ] = False,
     timeout: Annotated[float, typer.Option("--timeout", help="Таймаут, секунды.")] = 10.0,
     proxy: ProxyOpt = None,
     verbose: VerboseOpt = False,
@@ -1522,6 +1610,7 @@ def research(
             run_scan(host, timeout=timeout, **plan.kwargs()),
         )
 
+    failures: list[tuple[str, str]] = []
     if not summary_only:
         console.print(
             f"[grey50]Исследование: {len(sites)} сайтов, одновременно {jobs}. Прерванный "
@@ -1532,8 +1621,15 @@ def research(
         console.print(f"  проверено сейчас: {scanned}, было раньше: {before}")
         for domain, why in failures:
             console.print(f"  [#e5534b]✗[/] {esc(domain)}: {esc(why)}")
-    csv_path, html_path, total = research_summary(out, sites, show_domains=show_domains)
-    console.print(f"[#7fb069]✓[/] Сводка по {total} сайтам: {esc(html_path)}, {esc(csv_path)}")
+    try:
+        csv_path, html_path, total = research_summary(out, sites, show_domains=show_domains)
+    except (OSError, SuverenError) as exc:
+        raise _fail(str(exc), code=1) from exc
+    partial = bool(skipped or failures or total < len(sites))
+    status = "[#e6b450]![/] Неполная сводка" if partial else "[#7fb069]✓[/] Сводка"
+    console.print(f"{status} по {total} сайтам: {esc(html_path)}, {esc(csv_path)}")
+    if partial and strict:
+        raise typer.Exit(1)
 
 
 # --- draft ----------------------------------------------------------------------------
@@ -1639,9 +1735,15 @@ def company(
     verbose: VerboseOpt = False,
 ) -> None:
     """Проверить компанию: ЕГРЮЛ, санкционные списки, реестр операторов ПДн."""
+    from suveren.company import company_target
+
     _trace(verbose)
     _use_proxy(proxy)
     brand = _brand(brand_name, brand_logo, brand_url)
+    try:
+        target = company_target(target)
+    except InvalidTargetError as exc:
+        raise _fail(str(exc)) from exc
     console.print(header(__version__, target, "проверка компании"))
     console.print()
     try:
@@ -1661,6 +1763,7 @@ def company(
     except SuverenError as exc:
         raise _fail(str(exc)) from exc
 
+    report = public_company_report(report)
     rec = report.egrul
     rows = []
     if rec:
@@ -1672,7 +1775,7 @@ def company(
             rows.append(Text(rec.head, style="dim"))
     elif report.domain:
         rows.append(Text(f"Сайт {report.domain}, ИНН {report.inn or 'не найден'}"))
-    worst = min((c.status for c in report.checks), key=_status_rank, default=Status.UNKNOWN)
+    worst = checks_verdict(c.status for c in report.checks)
     verdict = {
         Status.FAIL: ("ЕСТЬ ПРОБЛЕМЫ", "bold white on red"),
         Status.WARN: ("ЕСТЬ ВОПРОСЫ", "bold black on yellow"),
@@ -1681,6 +1784,11 @@ def company(
     }[worst]
     rows.insert(0, Text(f" {verdict[0]} ", style=verdict[1]))
     rows.insert(1, Text(""))
+    unknown_checks = sum(c.status is Status.UNKNOWN for c in report.checks)
+    if unknown_checks:
+        rows.insert(
+            2, Text(f"Не проверено: {unknown_checks} из {len(report.checks)}.", style="dim")
+        )
     console.print(
         Panel(
             Text("\n").join(rows) if rows else Text(report.query),
@@ -1709,32 +1817,30 @@ def company(
             console.print(Text(f" ! {note}", style="dim"))
 
     console.print()
-    html_path = None
-    if not no_report or pdf is not None:
-        slug = report.inn or report.ogrn or report.domain or "company"
-        html_path = (
-            Path(tempfile.gettempdir()) / f"suveren-company-{slug}-{_stamp()}.html"
-            if no_report
-            else output or reports_dir() / f"company-{slug}-{_stamp()}.html"
-        )
-    write_company(report, html_path, json_path, brand)
+    slug = report.inn or report.ogrn or report.domain or "company"
+    permanent_html = (
+        None if no_report else output or reports_dir() / f"company-{slug}-{_stamp()}.html"
+    )
     files: list[tuple[str, Path]] = []
-    if html_path is not None:
-        if not no_report:
-            files.append(("отчёт", html_path))
-        if pdf is not None and _pdf(html_path, pdf):
-            files.append(("pdf", pdf))
-        if no_report:
-            html_path.unlink(missing_ok=True)  # only needed to print the PDF
-        elif open_report:
-            _open(html_path)
+    pdf_failed = False
+    try:
+        with _html_for_output(permanent_html, pdf) as html_path:
+            write_company(report, html_path, json_path, brand)
+            if permanent_html is not None:
+                files.append(("отчёт", permanent_html))
+            if html_path is not None and pdf is not None:
+                pdf_failed = not _pdf(html_path, pdf)
+                if not pdf_failed:
+                    files.append(("pdf", pdf))
+    except OSError as exc:
+        raise _fail(f"не удалось записать файл: {exc}", code=1) from exc
+    if permanent_html is not None and open_report:
+        _open(permanent_html)
     if json_path is not None:
         files.append(("json", json_path))
     print_footer(console, None, files)
-
-
-def _status_rank(status: Status) -> int:
-    return {Status.FAIL: 0, Status.WARN: 1, Status.OK: 2, Status.UNKNOWN: 3}[status]
+    if pdf_failed:
+        raise typer.Exit(1)
 
 
 # --- update ---------------------------------------------------------------------------
@@ -1817,13 +1923,13 @@ def doctor(
         bool,
         typer.Option(
             "--abroad",
-            help="Запуск не из России: если ЕГРЮЛ или реестр РКН не отвечают, это не ошибка.",
+            help="Из-за границы: отмечать неответившие российские реестры как непроверенные.",
         ),
     ] = False,
     proxy: ProxyOpt = None,
     verbose: VerboseOpt = False,
 ) -> None:
-    """Проверить, что все источники данных доступны и отвечают как ожидается."""
+    """Проверить доступность источников и, где возможно, формат ответа."""
     _trace(verbose)
     _use_proxy(proxy)
     with _spinner("[grey50]Проверяю источники данных…[/]"):
@@ -1838,10 +1944,14 @@ def doctor(
         table.add_row(f" {icon}", p.name, p.details, f"{p.seconds:.1f} с")
     console.print(table)
     broken = [p for p in probes if p.ok is False]
+    skipped = sum(p.ok is None for p in probes)
+    if skipped:
+        console.print(f"\n[#e6b450]Не проверено компонентов: {skipped}.[/]")
     if broken:
         console.print(f"\n[bold #e5534b]Не работает источников: {len(broken)}.[/]")
         raise typer.Exit(1)
-    console.print("\n[#7fb069]Все источники работают.[/]")
+    if not skipped:
+        console.print("\n[#7fb069]Все компоненты ответили на диагностические запросы.[/]")
 
 
 # --- menu -----------------------------------------------------------------------------
@@ -1850,12 +1960,12 @@ def doctor(
 @app.command()
 def menu() -> None:
     """Меню для работы без командной строки."""
-    run_menu(app, console)
+    run_menu(app, Console(highlight=False))
 
 
 def main_exe() -> None:
     """Entry point of the Windows .exe: a double click opens the menu."""
     if len(sys.argv) == 1:
-        run_menu(app, console)
+        menu()
     else:
         app()

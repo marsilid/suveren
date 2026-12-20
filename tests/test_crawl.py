@@ -102,12 +102,30 @@ def test_forms_on_inner_pages_are_checked():
 
 
 def test_repeated_header_form_counted_once():
-    form = '<form action="/auth/sms"><input type="tel" name="phone"></form>'
-    pages = [(f"/p{i}", form, parse_page(form)) for i in range(5)]
-    data = ComplianceInput(final_url=BASE, page=parse_page(form), deps=[], extra=pages)
-    consent = {c.title: c for c in evaluate(data, form)}["Согласие на обработку в формах"]
-    assert "Форм с персональными данными: 1" in consent.details
-    assert "(главная)" in consent.details
+    for action in (' action="/auth/sms"', "", ' action=""'):
+        form = f'<form{action}><input type="tel" name="phone"></form>'
+        pages = [(f"/p{i}", form, parse_page(form)) for i in range(5)]
+        data = ComplianceInput(final_url=BASE, page=parse_page(form), deps=[], extra=pages)
+        consent = {c.title: c for c in evaluate(data, form)}["Согласие на обработку в формах"]
+        assert "Форм с персональными данными: 1" in consent.details
+        assert "(главная)" in consent.details
+
+
+def test_repeated_form_keeps_different_targets_and_nearby_consent():
+    main = '<form action="send"><input type="tel" name="phone"></form>'
+    same_target = main + "<p>Я даю согласие на обработку персональных данных.</p>"
+    data = ComplianceInput(
+        final_url=BASE,
+        page=parse_page(main),
+        deps=[],
+        extra=[
+            ("/profile", same_target, parse_page(same_target)),
+            ("/catalog/item", main, parse_page(main)),
+        ],
+    )
+    consent = next(c for c in evaluate(data, main) if c.id == "SUV-PD-003")
+    assert "Форм с персональными данными: 3" in consent.details
+    assert len(consent.evidence) == 3
 
 
 def test_sitemap_from_robots_with_an_index_and_form_pages_only():

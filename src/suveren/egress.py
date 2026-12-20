@@ -24,8 +24,9 @@ _PROXY_HEADERS = (b"proxy-connection:", b"proxy-authorization:", b"connection:",
 class EgressProxy:
     """``async with EgressProxy(timeout) as proxy`` → ``proxy.url`` for Playwright."""
 
-    def __init__(self, timeout: float) -> None:
+    def __init__(self, timeout: float, *, offline: bool = False) -> None:
         self.timeout = timeout
+        self.offline = offline
         self.url = ""
         self._server: asyncio.Server | None = None
         self._tasks: set[asyncio.Task[None]] = set()
@@ -63,6 +64,11 @@ class EgressProxy:
             writer.close()
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        # Do not resolve or contact any host while printing, including browser requests
+        # that a page route would not see.
+        if self.offline:
+            await _refuse(writer, b"403 Forbidden")
+            return
         head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), self.timeout)
         if len(head) > MAX_HEAD:
             return

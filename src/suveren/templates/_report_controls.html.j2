@@ -1,0 +1,19 @@
+{% macro section_menu(nav) -%}
+  <nav class="toc" aria-label="Разделы отчёта">
+    <details class="section-menu">
+      <summary>Разделы отчёта <span>({{ nav | length }})</span></summary>
+      <ul class="section-links">
+        {% for n in nav %}<li><a href="{{ n.href }}">{{ n.title }}{% if n.fail %} <b class="c-fail">· {{ n.fail }} {{ n.fail | plural("проблема", "проблемы", "проблем") }}</b>{% endif %}{% if n.warn %} <b class="c-warn">· {{ n.warn }} {{ n.warn | plural("предупреждение", "предупреждения", "предупреждений") }}</b>{% endif %}</a></li>{% endfor %}
+      </ul>
+    </details>
+  </nav>
+{%- endmacro %}
+
+{% macro report_filters() -%}
+  <div id="report-details" tabindex="-1" class="filters" role="group" aria-labelledby="filter-label">
+    <span class="filters-label" id="filter-label">Фильтр проверок и зависимостей</span>
+    {% for key, label in [('all', 'Все'), ('attention', 'Требуют внимания'), ('unknown', 'Без результата'), ('ok', 'В порядке')] %}
+    <span class="filter-option"><input type="radio" name="flt" id="flt-{{ key }}"{% if loop.first %} checked{% endif %}><label for="flt-{{ key }}">{{ label }}</label></span>
+    {% endfor %}
+  </div>
+{%- endmacro %}

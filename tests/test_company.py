@@ -116,7 +116,7 @@ def test_site_whois_match_and_mismatch():
         query="example.ru", domain="example.ru", inn="7707083893", egrul=record()
     )
     report.whois_org = 'LLC "Romashka"'
-    assert statuses(report)["Сайт и компания"] is Status.OK
+    assert statuses(report)["Сайт и компания"] is Status.UNKNOWN
     report.whois_org = "OOO Vasilek"
     assert statuses(report)["Сайт и компания"] is Status.WARN
 
@@ -139,7 +139,7 @@ def test_site_with_nothing_to_compare_is_not_checked():
         for c in build_checks(silent, sanctions_ok=True, today=TODAY)
         if c.title == "Сайт и компания"
     )
-    assert check.status is Status.UNKNOWN and "ЕГРЮЛ не ответил" in check.details
+    assert check.status is Status.UNKNOWN and "запись ЕГРЮЛ не получена" in check.details
 
 
 def test_render_age():
@@ -301,3 +301,64 @@ def test_an_extra_list_that_did_not_load_keeps_the_answer_clean():
     report.sanctions_sources = ["eu", "us"]
     checks = {c.title: c for c in build_checks(report, sanctions_ok=True, today=date(2026, 10, 31))}
     assert checks["Санкционные списки"].status is Status.UNKNOWN
+
+
+def test_verified_public_operator_cards_survive_html_and_json_only_in_source_fields(tmp_path):
+    import json
+
+    from suveren.checks import Check
+    from suveren.privacy import redact_reference
+    from suveren.registries import RKN_URL
+    from suveren.report import write_company
+
+    report = CompanyReport("7707083893", inn="7707083893", egrul=record())
+    report.operator = RknOperator("77-15-000001", "ООО Пример", report.inn, "", TODAY, None)
+    card = RKN_URL + "?id=77-15-000001"
+    report.checks = build_checks(report, sanctions_ok=None, today=TODAY)
+    report.checks.append(
+        Check("Проверка компании", "Сайт и компания", Status.WARN, link=card + "&private=fixture")
+    )
+    page, data = tmp_path / "c.html", tmp_path / "c.json"
+    write_company(report, page, data)
+    exported = json.loads(data.read_text())
+    assert exported["rkn_operator"]["url"] == card
+    by_id = {c["id"]: c for c in exported["checks"]}
+    assert by_id["SUV-CO-006"]["link"] == card
+    assert by_id["SUV-CO-007"]["link"] == RKN_URL
+    assert f'href="{card}"' in page.read_text() and "private=fixture" not in page.read_text()
+    assert redact_reference(card) == RKN_URL  # raw identical spelling is not a trusted reference
+    assert redact_reference(report.operator.url, origin_only=True) == "https://pd.rkn.gov.ru/"
+    assert RknOperator("77-1&private=fixture", "", None, "", None, None).url == RKN_URL
+
+
+def test_a_nameless_record_and_an_undated_source_do_not_clear_the_company():
+    report = CompanyReport(
+        "7707083893", inn="7707083893", egrul=record(name_full="", name_short=None)
+    )
+    report.sanctions_sources = ["us", "eu", "uk"]
+    assert report.egrul.active is None
+    assert statuses(report)["ЕГРЮЛ / ЕГРИП"] is Status.UNKNOWN
+    assert sanctions_check(report).status is Status.UNKNOWN
+    report.egrul = record()
+    report.sanctions_undated = ["us"]
+    assert sanctions_check(report).status is Status.UNKNOWN
+    entry = Entry("us", "1", "entity", ["Демо"], [report.inn], "")
+    report.company_hits = [Hit(entry, "id", report.inn)]
+    assert sanctions_check(report).status is Status.WARN
+
+
+def test_company_queries_are_normalised_without_retaining_private_input():
+    import asyncio
+
+    import pytest
+
+    from suveren.company import company_target, run_company
+    from suveren.errors import InvalidTargetError
+
+    assert company_target(" PRIMER.TEST ") == "primer.test"
+    assert company_target("пример.рф") == "xn--e1afmkfd.xn--p1ai"
+    assert company_target(" 7707083893 ") == "7707083893"
+    for raw in ("https://user:fixture@primer.test", "primer.test/?secret=fixture", "bad fixture"):
+        with pytest.raises(InvalidTargetError) as err:
+            asyncio.run(run_company(raw))
+        assert "fixture" not in str(err.value)

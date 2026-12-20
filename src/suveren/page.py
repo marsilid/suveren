@@ -5,13 +5,73 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
-from urllib.parse import urljoin
+
+from suveren.utils import join_url
 
 _SKIP_TEXT = frozenset({"script", "style", "noscript", "template", "svg"})
 _FORM_BREAKS = frozenset(
     {"input", "button", "select", "textarea", "label", "p", "div", "li", "br", "fieldset"}
 )
 _BREAK = "\x00"
+
+
+class _Templates(HTMLParser):
+    """Mark complete inert subtrees, without rewriting active markup or script text."""
+
+    def __init__(self, html: str) -> None:
+        super().__init__(convert_charrefs=False)
+        self.html = html
+        self.lines = [0, *(m.end() for m in re.finditer(r"\n", html))]
+        self.depth = 0
+        self.start = 0
+        self.spans: list[tuple[int, int]] = []
+
+    def _source_pos(self) -> int:
+        line, col = self.getpos()
+        return self.lines[line - 1] + col
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "template":
+            if not self.depth:
+                self.start = self._source_pos()
+            self.depth += 1
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        # In text/html a slash does not close a non-void template element.
+        if tag == "template":
+            self.handle_starttag(tag, attrs)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "template" and self.depth:
+            self.depth -= 1
+            if not self.depth:
+                end = self.html.find(">", self._source_pos())
+                self.spans.append((self.start, len(self.html) if end < 0 else end + 1))
+
+
+def active_markup(html: str) -> str:
+    """HTML excluding <template> contents, which do not themselves render or load."""
+    if "<template" not in html.lower():
+        return html
+    parser = _Templates(html)
+    try:
+        parser.feed(html)
+        parser.close()
+    except (ValueError, AssertionError):
+        # If parsing stopped, don't turn the unparsed remainder into evidence.
+        parser.spans.append((parser.start if parser.depth else parser._source_pos(), len(html)))
+    else:
+        if parser.depth:
+            parser.spans.append((parser.start, len(html)))
+    if not parser.spans:
+        return html
+    out: list[str] = []
+    end = 0
+    for start, close in parser.spans:
+        out.append(html[end:start])
+        end = close
+    out.append(html[end:])
+    return " ".join(out)
 
 
 @dataclass(slots=True)
@@ -26,6 +86,9 @@ class FormInput:
     name: str
     hint: str  # id, placeholder and aria-label joined, for heuristics
     checked: bool = False
+    autocomplete: str = ""
+    label: str = ""
+    required: bool = False
 
 
 @dataclass(slots=True)
@@ -57,6 +120,9 @@ class _Parser(HTMLParser):
         self._link: Link | None = None
         self._form: Form | None = None
         self._form_text: list[str] = []
+        self._form_ids: dict[str, FormInput] = {}
+        self._form_labels: dict[str, str] = {}
+        self._label: tuple[str, int, list[str]] | None = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         a = {k: (v or "") for k, v in attrs}
@@ -67,20 +133,31 @@ class _Parser(HTMLParser):
         elif tag == "a":
             self._link = Link(a.get("href", ""), "")
         elif tag == "form":
+            if self._form is not None:
+                self._finish_form()
             self._form = Form(a.get("action", ""))
             self._form_text = []
+            self._form_ids = {}
+            self._form_labels = {}
+        if tag == "label" and self._form is not None:
+            self._finish_label()
+            self._label = (a.get("for", ""), len(self._form.inputs), [])
         if self._form is not None and tag in _FORM_BREAKS:
             self._form_text.append(_BREAK)
         if tag in ("input", "textarea", "select") and self._form is not None:
             hint = " ".join(a.get(k, "") for k in ("id", "placeholder", "aria-label", "class"))
-            self._form.inputs.append(
-                FormInput(
-                    type=(a.get("type") or ("text" if tag != "select" else "select")).lower(),
-                    name=a.get("name", ""),
-                    hint=hint,
-                    checked="checked" in a,
-                )
+            field = FormInput(
+                type=(a.get("type") or ("text" if tag != "select" else "select")).lower(),
+                name=a.get("name", ""),
+                hint=hint,
+                checked="checked" in a,
+                autocomplete=a.get("autocomplete", "").casefold(),
+                label=a.get("aria-label", ""),
+                required="required" in a,
             )
+            self._form.inputs.append(field)
+            if a.get("id"):
+                self._form_ids.setdefault(a["id"], field)
 
     def handle_endtag(self, tag: str) -> None:
         if tag in _SKIP_TEXT and self._skip:
@@ -92,10 +169,28 @@ class _Parser(HTMLParser):
         elif tag == "form" and self._form is not None:
             self._finish_form()
         elif self._form is not None and tag in _FORM_BREAKS:
+            if tag == "label":
+                self._finish_label()
             self._form_text.append(_BREAK)
+
+    def _finish_label(self) -> None:
+        if self._label is None or self._form is None:
+            return
+        target, index, text = self._label
+        label = " ".join(" ".join(text).split())
+        if target:
+            self._form_labels[target] = label
+        elif index < len(self._form.inputs):
+            self._form.inputs[index].label = label or self._form.inputs[index].label
+        self._label = None
 
     def _finish_form(self) -> None:
         assert self._form is not None
+        self._finish_label()
+        for target, label in self._form_labels.items():
+            field = self._form_ids.get(target)
+            if field is not None and label:
+                field.label = label
         joined = " ".join(self._form_text)
         self._form.text = " ".join(joined.replace(_BREAK, " ").split())
         self._form.statements = [
@@ -112,6 +207,8 @@ class _Parser(HTMLParser):
             self._link.text += " " + data
         if self._form is not None:
             self._form_text.append(data)
+        if self._label is not None:
+            self._label[2].append(data)
 
     def close(self) -> None:
         super().close()
@@ -138,18 +235,19 @@ def with_base(base_href: str, href: str) -> str:
     href = href.strip()
     if not href or not base_href or href.lower().startswith(_NOT_RESOLVED):
         return href
-    return urljoin(base_href, href)
+    joined = join_url(base_href, href)
+    return joined if joined is not None else href
 
 
 def document_base(url: str, html: str) -> str:
     """The address that relative URLs in ``html`` resolve against: ``url``, or its first
     <base href> when there is one. For code that reads src= and href= from raw HTML."""
-    m = _BASE_TAG.search(html)
+    m = _BASE_TAG.search(active_markup(html))
     href = next((g for g in m.groups() if g is not None), "").strip() if m else ""
     if not href:
         return url
-    joined = urljoin(url, href)
-    return joined if joined.startswith(("http://", "https://")) else url
+    joined = join_url(url, href)
+    return joined if joined and joined.startswith(("http://", "https://")) else url
 
 
 _LINKED_FORM = re.compile(
@@ -230,17 +328,17 @@ def page_code(html: str, *, links: bool = True) -> str:
     """
     parser = _CodeParser(links=links)
     try:
-        parser.feed(html)
+        parser.feed(active_markup(html))
         parser.close()
-    except Exception:  # malformed markup: better a false positive than a missed script
-        return html
+    except Exception:  # report only the markup actually parsed
+        pass
     return "\n".join(parser.parts)
 
 
 def parse_page(html: str) -> Page:
     parser = _Parser()
     try:
-        parser.feed(html)
+        parser.feed(active_markup(html))
         parser.close()
     except Exception:  # malformed markup: keep whatever was parsed
         pass

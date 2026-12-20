@@ -7,9 +7,9 @@
     <span class="meta">{{ generated.strftime("%d.%m.%Y %H:%M") }}</span>
   </header>
   <h1>Проверено сайтов: {{ rows | length }}</h1>
-  {% set grades = rows | map(attribute="grade") | list %}
-  <p class="card batch-total"><span class="batch-total-label">Итого</span>{% for g in "ABCDF" if g in grades %}<span class="batch-total-item"><span class="mini-grade grade-{{ g }}">{{ g }}</span>{{ grades | select("equalto", g) | list | length }} {{ grades | select("equalto", g) | list | length | plural("сайт", "сайта", "сайтов") }}</span>{% endfor %}{% if failed %}<span class="batch-total-item"><a href="#failed">не удалось проверить: {{ failed | length }}</a></span>{% endif %}</p>
-  <p class="toc-legend">Колонка «152-ФЗ»: <span class="st-fail">✗</span> — проблемы, <span class="st-warn">!</span> — внимание, <span class="st-ok">✓</span> — в порядке. Кольцо — общая оценка (A–F), число рядом — балл из 100; «?» означает неполную оценку.</p>
+  {% set grades = rows | map(attribute="label") | list %}
+  <p class="card batch-total"><span class="batch-total-label">Итого</span>{% for g in "ABCDF" %}{% for label in [g, g ~ "?"] if label in grades %}{% set n = grades | select("equalto", label) | list | length %}<span class="batch-total-item"><span class="mini-grade grade-{{ g }}{% if label != g %} grade-partial{% endif %}">{{ label }}</span>{{ n }} {{ n | plural("сайт", "сайта", "сайтов") }}</span>{% endfor %}{% endfor %}{% if failed %}<span class="batch-total-item"><a href="#failed">не удалось проверить: {{ failed | length }}</a></span>{% endif %}</p>
+  <p class="toc-legend">Колонка «152-ФЗ»: <span class="st-fail">✗</span> — проблемы, <span class="st-warn">!</span> — внимание, <span class="st-ok">✓</span> — в порядке, <span class="st-unknown">?</span> — не проверено. Кольцо — общая оценка (A–F), число рядом — балл из 100; «?» означает неполную оценку.</p>
 
   <div class="card table-wrap cards-on-mobile">
     <table>
@@ -22,14 +22,15 @@
         <tr>
           <td class="nowrap"><a href="{{ r.target }}.html">{{ r.target }}</a>{% if row.blocked %}<br><span class="badge sev-high"><span>заблокирован</span></span>{% endif %}</td>
           <td data-label="Общая оценка"><span class="mini-grade grade-{{ row.grade }}{% if row.label|length > 1 %} grade-partial{% endif %}">{{ row.label }}</span> {{ row.score }}{% if row.missed %}<br><small class="empty">неполная, не проверены: {{ row.missed | join(", ") }}</small>{% elif row.unchecked %}<br><small class="empty">не проверено {{ row.unchecked[0] }} из {{ row.unchecked[1] }}</small>{% endif %}</td>
-          <td data-label="Независимость"><span class="grade-{{ r.grade }}">{{ r.score }}</span> / 100</td>
+          <td data-label="Независимость"><span class="grade-{{ r.grade }}">{{ r.score }}</span> / 100{% if r.independence_incomplete %}<br><small class="empty">охват неполный</small>{% endif %}</td>
           <td data-label="Сервисы: иностр. / рос.">{{ r.foreign_count }} / {{ r.domestic_count }}</td>
           <td class="nowrap" data-label="152-ФЗ">
             {% if row.fails %}<span class="st-fail" title="Проблемы по 152-ФЗ">✗ {{ row.fails }}</span>{% endif %}
             {% if row.warns %}<span class="st-warn" title="Требует внимания по 152-ФЗ">! {{ row.warns }}</span>{% endif %}
-            {% if not row.fails and not row.warns %}{% if row.pd_checked %}<span class="st-ok" title="152-ФЗ в порядке">✓</span>{% else %}<span class="empty">не проверено</span>{% endif %}{% endif %}
+            {% if row.pd_status == "ok" %}<span class="st-ok" title="В выполненных проверках 152-ФЗ замечаний нет">✓</span>{% endif %}
+            {% if row.pd_unknown %}<span class="st-unknown" title="Проверки 152-ФЗ выполнены не полностью">? не проверено: {{ row.pd_unknown }}</span>{% elif row.pd_status == "unknown" %}<span class="empty">не проверено</span>{% endif %}
           </td>
-          <td data-label="Главные риски">{% for f in row.top %}{{ f.title }}{% if not loop.last %}<br>{% endif %}{% else %}<span class="empty">нет</span>{% endfor %}</td>
+          <td data-label="Главные риски">{% for title in row.top %}{{ title }}{% if not loop.last %}<br>{% endif %}{% else %}<span class="empty">В проверенном объёме не выявлены</span>{% endfor %}</td>
         </tr>
       {% endfor %}
       </tbody>

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum, IntEnum
 from typing import Any
@@ -12,6 +12,12 @@ from suveren import __version__
 from suveren.checks import Check
 from suveren.fines import FineEstimate, estimate
 from suveren.history import Changes
+from suveren.privacy import (
+    public_page_identity,
+    redact_check,
+    redact_data,
+    redact_text,
+)
 from suveren.utils import clean_text, country_name
 
 
@@ -79,9 +85,8 @@ class Category(str, Enum):
 
 
 _PD_NOTE = (
-    " Скрипт работает в браузере посетителя и передаёт его IP-адрес и cookies на иностранные "
-    "серверы. Это может считаться трансграничной передачей персональных данных (152-ФЗ), "
-    "о которой нужно уведомлять Роскомнадзор."
+    " Найден признак подключения внешнего сервиса. Сам факт подключения не доказывает "
+    "отправку cookies, состав данных или место их хранения. Уточните это у владельца сайта."
 )
 
 CATEGORIES: dict[Category, CategoryInfo] = {
@@ -295,10 +300,8 @@ class Dependency:
 
     @property
     def stored_abroad(self) -> bool | None:
-        """Is the server outside Russia: by its physical place when known, else by the
-        network owner (152-ФЗ, ст. 18 ч. 5 is about where the data is)."""
-        country = self.located or self.country
-        return None if not country else country.upper() != "RU"
+        """Is the visible endpoint geolocated outside Russia? Not a data-storage check."""
+        return None if not self.located else self.located.upper() != "RU"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -311,6 +314,7 @@ class Dependency:
             "severity": self.severity.label if self.severity is not None else None,
             "note": self.note,
             "located": self.located,
+            **({"located_by": self.located_by} if self.located_by else {}),
         }
 
 
@@ -345,8 +349,9 @@ UNSEEN_CAP = 89
 # 1.4: "evidence" of each check; 1.5: facts.page_unseen; 1.6: history uneven runs;
 # 1.7: facts.dns_unanswered; 1.8: "plugins"; 1.9: "accepted" of each check;
 # 1.10: "located" of each dependency; 1.11: fines for small and medium business and the
-# notes of the fine model.
-SCHEMA_VERSION = "1.11"
+# notes of the fine model; 1.12: effective scan scope and comparison details;
+# 1.13: safe start-page identity, browser completeness and uncertain history.
+SCHEMA_VERSION = "1.13"
 
 GRADE_THRESHOLDS = (("A", 90), ("B", 75), ("C", 60), ("D", 40))
 
@@ -374,6 +379,18 @@ class Report:
     history: Changes | None = None
     # Third-party plugins that ran (name, source): their checks are not Suveren's.
     plugins: list[dict[str, str]] = field(default_factory=list)
+    # The start page is not necessarily the redirect destination.
+    requested_path: str | None = None
+    requested_scheme: str | None = None  # None = automatic choice for a bare domain
+
+    @property
+    def browser_incomplete(self) -> bool:
+        scope = self.facts.get("scan_scope")
+        return (
+            isinstance(scope, dict)
+            and scope.get("browser") is True
+            and self.facts.get("browser_complete", self.facts.get("rendered")) is not True
+        )
 
     @property
     def check_groups(self) -> list[tuple[str, list[Check]]]:
@@ -390,9 +407,34 @@ class Report:
     @property
     def score(self) -> int:
         score = max(0, 100 - sum(PENALTIES[f.severity] for f in self.findings))
-        # Scripts and widgets come from the page, DNS and hosting from the site's DNS:
-        # without them they are unseen, not absent.
-        return min(score, UNSEEN_CAP) if self.page_unseen or self.dns_unanswered else score
+        return min(score, UNSEEN_CAP) if self.independence_incomplete else score
+
+    @property
+    def independence_incomplete(self) -> bool:
+        """Coverage gaps that prevent a fully checked domestic-dependency grade."""
+        return bool(
+            self.browser_incomplete
+            or self.page_unseen
+            or self.dns_unanswered
+            or self.unknown_jurisdictions
+            or self.unreadable_inner_pages
+        )
+
+    @property
+    def unreadable_inner_pages(self) -> int:
+        """Selected pages missing due to read/size failures, excluding outside links and repeats."""
+        coverage = self.facts.get("inner_page_coverage")
+        skips = coverage.get("skipped") if isinstance(coverage, dict) else None
+        if not isinstance(skips, dict):
+            return 0
+        return sum(
+            n for key in ("unreadable", "truncated") if type(n := skips.get(key)) is int and n > 0
+        )
+
+    @property
+    def unknown_jurisdictions(self) -> int:
+        """Identified dependencies whose owner's country was not established."""
+        return sum(d.foreign is None for d in self.dependencies)
 
     @property
     def page_unseen(self) -> str | None:
@@ -437,15 +479,65 @@ class Report:
     def sorted_findings(self) -> list[Finding]:
         return sorted(self.findings, key=lambda f: f.severity, reverse=True)
 
+    def for_export(self) -> Report:
+        """Shareable presentation data, separate from the facts used to reach a verdict."""
+        history = self.history
+        if history is not None:
+            history = replace(
+                history,
+                since=redact_text(history.since),
+                removed=[(redact_text(c), redact_text(s), f) for c, s, f in history.removed],
+                added=[(redact_text(c), redact_text(s), f) for c, s, f in history.added],
+                checks=[replace(c, title=redact_text(c.title)) for c in history.checks],
+                incomplete=(redact_data(history.incomplete[0]), redact_data(history.incomplete[1])),
+                appeared=redact_data(history.appeared),
+                vanished=redact_data(history.vanished),
+            )
+        return replace(
+            self,
+            target=redact_text(self.target),
+            requested_path=public_page_identity(self.requested_path, self.requested_scheme)["path"],
+            dependencies=[
+                replace(
+                    d,
+                    service=redact_text(d.service),
+                    evidence=redact_text(d.evidence),
+                    note=redact_text(d.note),
+                    alternative=redact_text(d.alternative),
+                )
+                for d in self.dependencies
+            ],
+            findings=[
+                replace(
+                    f,
+                    title=redact_text(f.title),
+                    description=redact_text(f.description),
+                    recommendation=redact_text(f.recommendation),
+                    services=redact_data(f.services),
+                )
+                for f in self.findings
+            ],
+            facts=redact_data(self.facts),
+            notes=redact_data(self.notes),
+            checks=[redact_check(c) for c in self.checks],
+            history=history,
+            plugins=redact_data(self.plugins),
+        )
+
     def to_dict(self) -> dict[str, Any]:
         from suveren.advice import incomplete, overall_score  # advice reads the report
         from suveren.migration import plan as migration_plan  # migration imports models
 
+        public = self.for_export()
+        # Fine references come from the packaged rules, not from scanned text.
+        # Check titles have already gone through the normal export redaction.
+        fines = public.fines
         return {
             "tool": "suveren",
             "schema_version": SCHEMA_VERSION,
             "tool_version": __version__,
-            "target": self.target,
+            "target": public.target,
+            "requested_page": public_page_identity(self.requested_path, self.requested_scheme),
             "started_at": self.started_at.isoformat(),
             "finished_at": self.finished_at.isoformat() if self.finished_at else None,
             "score": self.score,
@@ -454,13 +546,13 @@ class Report:
             "overall_grade": grade_for(overall_score(self)),
             "overall_incomplete": incomplete(self),
             "countries": dict(self.countries),
-            "findings": [f.to_dict() for f in self.sorted_findings()],
-            "dependencies": [d.to_dict() for d in self.dependencies],
-            "checks": [c.to_dict() for c in self.checks],
-            "fines": self.fines.to_dict() if self.fines else None,
-            "migration": [m.to_dict() for m in migration_plan(self.findings)],
-            "facts": self.facts,
-            "notes": self.notes,
-            **({"history": self.history.to_dict()} if self.history else {}),
-            **({"plugins": self.plugins} if self.plugins else {}),
+            "findings": [f.to_dict() for f in public.sorted_findings()],
+            "dependencies": [d.to_dict() for d in public.dependencies],
+            "checks": [c.to_dict() for c in public.checks],
+            "fines": fines.to_dict() if fines else None,
+            "migration": [m.to_dict() for m in migration_plan(public.findings)],
+            "facts": public.facts,
+            "notes": public.notes,
+            **({"history": public.history.to_dict()} if public.history else {}),
+            **({"plugins": public.plugins} if public.plugins else {}),
         }

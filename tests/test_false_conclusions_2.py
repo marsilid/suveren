@@ -98,7 +98,7 @@ def test_name_servers_inside_a_service_are_not_a_free_domain():
     assert run(go()) == []
 
 
-# --- SUV-OWN-001: the files are looked for where the site really is -----------------------
+# --- SUV-OWN-001: only the exact independently confirmed HTTPS site ---------------------
 
 
 def own_files(handler):
@@ -110,16 +110,17 @@ def own_files(handler):
 
 
 def test_service_files_are_found_behind_the_redirect_to_www():
+    asked = []
+
     def handler(request):
+        asked.append(request.url.host)
         if request.url.host == "a.ru":
-            return httpx.Response(301, headers={"location": f"https://www.a.ru{request.url.path}"})
-        if request.url.path == "/.env":
-            return httpx.Response(200, text="DB_PASSWORD=s3cret\n")
-        return httpx.Response(404)
+            return httpx.Response(301, headers={"location": "https://www.a.ru/landing"})
+        return httpx.Response(200, text="Обычная страница")
 
     check = own_files(handler)
-    assert check.status is Status.FAIL
-    assert check.evidence[0].value == "https://www.a.ru/.env"
+    assert check.status is Status.UNKNOWN and not check.evidence
+    assert set(asked) == {"a.ru"}
 
 
 def test_a_redirect_to_another_site_is_not_followed():
@@ -128,18 +129,24 @@ def test_a_redirect_to_another_site_is_not_followed():
     def handler(request):
         asked.append(request.url.host)
         if request.url.host == "a.ru":
-            return httpx.Response(302, headers={"location": "https://parking.example/.env"})
-        return httpx.Response(200, text="DB_PASSWORD=s3cret\n")
+            return httpx.Response(302, headers={"location": "https://parking.example/landing"})
+        return httpx.Response(200, text="Обычная страница")
 
-    assert own_files(handler).status is Status.OK
+    check = own_files(handler)
+    assert check.status is Status.UNKNOWN and not check.evidence
     assert set(asked) == {"a.ru"}
 
 
 def test_a_redirect_loop_ends():
+    asked = []
+
     def handler(request):
+        asked.append(str(request.url))
         return httpx.Response(301, headers={"location": str(request.url)})
 
-    assert own_files(handler).status is Status.OK
+    check = own_files(handler)
+    assert check.status is Status.UNKNOWN and not check.evidence
+    assert asked and len(asked) == len(set(asked))
 
 
 # --- scenarios say what the check they rest on says ---------------------------------------
@@ -223,8 +230,10 @@ def test_unknown_providers_are_not_called_russian(deps):
 
 
 def test_known_russian_providers_are_ok():
-    check = infra_check([dep(Category.DNS, "Selectel", "RU"), dep(Category.HOSTING, "Beget", "RU")])
-    assert check.status is Status.OK
+    known = [dep(Category.DNS, "Selectel", "RU"), dep(Category.HOSTING, "Beget", "RU")]
+    assert infra_check(known).status is Status.UNKNOWN  # mail was not observed
+    check = infra_check([*known, dep(Category.MAIL, "Mail", "RU")])
+    assert check.status is Status.OK and "переключение на резерв не проверялись" in check.details
 
 
 # --- SUV-CO-008: the answer names what was looked for ---------------------------------------

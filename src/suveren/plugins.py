@@ -12,36 +12,36 @@ be mistaken for Suveren's checks; an ID that breaks the rule turns into a "not
 checked" verdict that says why.
 
 Plugins run only when named: ``suveren scan site.ru --plugin path/to/check.py``.
-Loading one runs its code, as importing any Python module does; run only plugins you
-trust, as you would any other program. A plugin that raises, calls ``sys.exit`` or
-hangs, even in a blocking call such as ``time.sleep``, costs only its own verdict: it
-runs in its own thread with its own event loop and HTTP client, so the scan goes on
-and the report says what happened.
+Only a separate worker imports and runs the code. A worker that hangs, including
+on import, is killed at the deadline. The worker runs with the operator's usual
+permissions; a process boundary is not a security sandbox. Run only trusted plugins.
 """
 
 from __future__ import annotations
 
 import asyncio
-import contextlib
-import importlib
-import importlib.util
-import inspect
+import json
 import re
 import sys
-import threading
-from dataclasses import dataclass, field, replace
+from asyncio import BaseTransport, SubprocessTransport, WriteTransport
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from types import ModuleType
-from typing import Any
+from typing import Any, cast
 
 import httpx
 
-from suveren.checks import Check, Status
+from suveren import proxy
+from suveren.checks import Check, Evidence, Status
 from suveren.errors import SuverenError
+from suveren.privacy import redact_text
 
 GROUP_PLUGINS = "Проверки из плагинов"
 TIMEOUT = 60.0  # seconds per plugin
+MAX_REQUEST = 16 * 1024 * 1024
+MAX_RESPONSE = 2 * 1024 * 1024
+WORKER_FLAG = "--suveren-plugin-worker"
 PLUGIN_ID = re.compile(r"^(?!SUV-)[A-Z][A-Z0-9]{1,15}-[A-Z0-9]{1,15}-[0-9]{3}$")
+_DIAGNOSTIC = "PLUGIN-ERROR-"
 
 
 class PluginError(SuverenError):
@@ -65,48 +65,19 @@ class PluginContext:
 class Plugin:
     name: str
     source: str
-    module: ModuleType
+    file: str | None = None  # resolved local path; otherwise source is an import name
 
 
 def load(spec: str) -> Plugin:
-    """A plugin from a file path ("checks/sec_txt.py") or a module name ("acme.checks")."""
+    """Validate the reference without running any code, including a package's __init__."""
     path = Path(spec)
-    try:
-        if path.suffix == ".py":
-            if not path.is_file():
-                raise PluginError(f"плагин {spec} не найден")
-            module_spec = importlib.util.spec_from_file_location(
-                f"suveren_plugin_{path.stem}", path
-            )
-            if module_spec is None or module_spec.loader is None:
-                raise PluginError(f"плагин {spec} не загружается")
-            module = importlib.util.module_from_spec(module_spec)
-            # dataclasses and typing look the module up by name while it loads.
-            sys.modules[module_spec.name] = module
-            try:
-                module_spec.loader.exec_module(module)
-            except BaseException:
-                sys.modules.pop(module_spec.name, None)
-                raise
-        else:
-            module = importlib.import_module(spec)
-    except PluginError:
-        raise
-    except (Exception, SystemExit) as exc:  # a plugin's import error must say where it came from
-        raise PluginError(f"плагин {spec} не загрузился: {exc!r:.200}") from exc
-    run = getattr(module, "run", None)
-    if not callable(run) or not inspect.iscoroutinefunction(run):
-        raise PluginError(f"в плагине {spec} нет функции async def run(ctx)")
-    return Plugin(str(getattr(module, "NAME", path.stem or spec)), spec, module)
-
-
-class PluginCrashed(Exception):
-    """A plugin ended with a BaseException that is not an Exception (SystemExit,
-    KeyboardInterrupt, CancelledError): raised as is into the scan's loop, it would stop
-    or cancel the whole scan. ``str()`` is the original's repr."""
-
-    def __init__(self, original: BaseException) -> None:
-        super().__init__(repr(original))
+    if path.suffix.lower() == ".py":
+        if not path.is_file():
+            raise PluginError(f"плагин {spec} не найден")
+        return Plugin(path.stem, spec, str(path.absolute()))
+    if not all(name.isidentifier() for name in spec.split(".")):
+        raise PluginError("плагин должен быть .py-файлом или именем установленного модуля")
+    return Plugin(path.stem or spec, spec)
 
 
 def _broken(plugin: Plugin, why: str) -> Check:
@@ -114,79 +85,190 @@ def _broken(plugin: Plugin, why: str) -> Check:
         GROUP_PLUGINS,
         f"Плагин «{plugin.name}»",
         Status.UNKNOWN,
-        f"Не проверено: {why}.",
+        f"Не проверено: {redact_text(why)}.",
         id="PLUGIN-ERROR-000",
     )
 
 
-async def _in_thread(plugin: Plugin, ctx: PluginContext, timeout: float) -> Any:
-    """``run(ctx)`` in a daemon thread with its own loop and client: a plugin that
-    blocks cannot stall the scan, and one left hanging does not hold up the exit."""
-    from suveren import collect
+class _WorkerPipe(asyncio.SubprocessProtocol):
+    """Bound the result and retain a way to close both pipes before awaiting reaping."""
 
-    loop = asyncio.get_running_loop()
-    done: asyncio.Future[Any] = loop.create_future()
+    def __init__(self) -> None:
+        self.closed: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self.transport: SubprocessTransport | None = None
+        self.data = bytearray()
+        self.too_big = False
 
-    def settle(result: Any, error: BaseException | None) -> None:
-        if done.done():
+    def connection_made(self, transport: BaseTransport) -> None:
+        self.transport = cast(SubprocessTransport, transport)
+
+    def pipe_data_received(self, fd: int, data: bytes) -> None:
+        if self.too_big:
             return
-        if error is None:
-            done.set_result(result)
+        if len(self.data) + len(data) > MAX_RESPONSE:
+            self.too_big = True
+            if self.transport is not None:
+                self.transport.close()
         else:
-            done.set_exception(error)
+            self.data.extend(data)
 
-    async def go() -> Any:
-        async with collect.make_client(min(timeout, 30.0)) as client:
-            return await plugin.module.run(replace(ctx, client=client))
+    def connection_lost(self, exc: Exception | None) -> None:
+        if not self.closed.done():
+            self.closed.set_result(None)
 
-    def report(result: Any, error: BaseException | None) -> None:
-        # A plugin cut by the timeout may finish after the scan closed its loop:
-        # nobody waits for that answer any more.
-        with contextlib.suppress(RuntimeError):
-            loop.call_soon_threadsafe(settle, result, error)
 
-    def target() -> None:
-        try:
-            result = asyncio.run(go())
-        except Exception as exc:
-            report(None, exc)
-        except BaseException as exc:  # SystemExit, Ctrl+C, cancel: they end this thread only
-            report(None, PluginCrashed(exc))
+def _worker_command() -> tuple[str, ...]:
+    if getattr(sys, "frozen", False):
+        return (sys.executable, WORKER_FLAG)
+    # Do not let the working directory shadow the Suveren installation's worker.
+    return (sys.executable, "-P", "-m", "suveren._plugin_worker")
+
+
+def _encode(data: dict[str, Any]) -> bytes:
+    return json.dumps(data, ensure_ascii=False).encode("utf-8", errors="replace")
+
+
+async def _exchange(request: bytes) -> Any:
+    worker = _WorkerPipe()
+    transport, _ = await asyncio.get_running_loop().subprocess_exec(
+        lambda: worker,
+        *_worker_command(),
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    try:
+        pipe = transport.get_pipe_transport(0)
+        if not isinstance(pipe, WriteTransport):
+            raise PluginError("не удалось открыть канал процесса плагина")
+        pipe.write(request)
+        pipe.close()  # worker sees EOF after the request has been written
+        await asyncio.shield(worker.closed)
+        if worker.too_big:
+            raise PluginError("плагин вернул слишком большой ответ")
+        if transport.get_returncode():
+            raise PluginError(f"процесс плагина завершился (код {transport.get_returncode()})")
+        return json.loads(worker.data)
+    finally:
+        # Also on timeout or a cancelled scan. Closing the transport sends a hard
+        # kill to a running worker and closes pipes so a stalled read cannot delay it.
+        transport.close()
+        await asyncio.shield(worker.closed)
+
+
+def _request(plugin: Plugin, ctx: PluginContext, timeout: float) -> bytes:
+    upstream = proxy.current()
+    data = _encode(
+        {
+            "plugin": asdict(plugin),
+            "context": {
+                "host": ctx.host,
+                "domain": ctx.domain,
+                "final_url": ctx.final_url,
+                "html": ctx.html,
+                "headers": ctx.headers,
+                "services": ctx.services,
+            },
+            "proxy": asdict(upstream) if upstream is not None else None,
+            "timeout": min(timeout, 30.0),
+        }
+    )
+    if len(data) > MAX_REQUEST:
+        raise PluginError("контекст слишком велик для передачи плагину")
+    return data
+
+
+def _decode_check(item: dict[str, Any]) -> Check:
+    id_ = item.get("id")
+    if not isinstance(id_, str) or not PLUGIN_ID.fullmatch(id_) or id_.startswith(_DIAGNOSTIC):
+        raise ValueError("id")
+    for key in ("group", "title", "details", "recommendation"):
+        if not isinstance(item.get(key), str):
+            raise ValueError(key)
+    for key in ("link", "law"):
+        if item.get(key) is not None and not isinstance(item[key], str):
+            raise ValueError(key)
+    if not isinstance(item.get("evidence"), list):
+        raise ValueError("evidence")
+    return Check(
+        group=item["group"],
+        title=item["title"],
+        status=Status(item["status"]),
+        details=item["details"],
+        recommendation=item["recommendation"],
+        link=item["link"],
+        law=item["law"],
+        id=id_,
+        evidence=[Evidence(**evidence) for evidence in item["evidence"]],
+    )
+
+
+async def _run(plugin: Plugin, ctx: PluginContext, timeout: float) -> tuple[Plugin, list[Check]]:
+    try:
+        result = await asyncio.wait_for(_exchange(_request(plugin, ctx, timeout)), timeout)
+    except TimeoutError:
+        return plugin, [_broken(plugin, f"плагин не уложился в {timeout:g} с; процесс остановлен")]
+    except PluginError as exc:
+        return plugin, [_broken(plugin, str(exc))]
+    except Exception as exc:  # the worker's failure does not invalidate other checks
+        return plugin, [
+            _broken(plugin, f"не удалось получить ответ плагина ({type(exc).__name__})")
+        ]
+
+    if not isinstance(result, dict):
+        return plugin, [_broken(plugin, "неверный ответ процесса плагина")]
+    if isinstance(name := result.get("name"), str) and name:
+        plugin = replace(plugin, name=redact_text(name[:200]))
+    if isinstance(error := result.get("error"), str):
+        return plugin, [_broken(plugin, error[:500])]
+    items = result.get("checks")
+    if not isinstance(items, list):
+        return plugin, [_broken(plugin, "неверный ответ процесса плагина")]
+    checks = []
+    for item in items:
+        if isinstance(item, dict) and isinstance(error := item.get("error"), str):
+            checks.append(_broken(plugin, error[:500]))
         else:
-            report(result, None)
-
-    threading.Thread(target=target, name=f"plugin {plugin.name}", daemon=True).start()
-    return await done
+            try:
+                checks.append(_decode_check(item))
+            except (TypeError, ValueError, KeyError, AttributeError):
+                checks.append(_broken(plugin, "неверный формат результата проверки"))
+    return plugin, checks
 
 
 async def run_plugin(plugin: Plugin, ctx: PluginContext, timeout: float = TIMEOUT) -> list[Check]:
-    try:
-        result = await asyncio.wait_for(_in_thread(plugin, ctx, timeout), timeout)
-    except TimeoutError:
-        return [_broken(plugin, f"плагин не уложился в {timeout:.0f} с")]
-    except PluginCrashed as exc:
-        return [_broken(plugin, f"плагин завершился с ошибкой {exc!s:.200}")]
-    except Exception as exc:  # isolate the plugin: its bug is not the scan's
-        return [_broken(plugin, f"плагин завершился с ошибкой {exc!r:.200}")]
-    if not isinstance(result, list) or not all(isinstance(c, Check) for c in result):
-        return [_broken(plugin, "плагин вернул не список проверок Check")]
-    checks = []
-    for check in result:
-        if not PLUGIN_ID.match(check.id or ""):
-            checks.append(
-                _broken(
-                    plugin,
-                    f"ID «{check.id}» не по правилу: свой префикс, например ACME-WEB-001, "
-                    "и никогда SUV-",
-                )
-            )
-            continue
-        checks.append(check)
+    _, checks = await _run(plugin, ctx, timeout)
     return checks
 
 
-async def run_plugins(plugins: list[Plugin], ctx: PluginContext) -> list[Check]:
+async def run_plugins(
+    plugins: list[Plugin], ctx: PluginContext, *, metadata: list[dict[str, str]] | None = None
+) -> list[Check]:
     checks: list[Check] = []
+    seen: set[str] = set()
+    errors: list[Check] = []
+    first_error_at = 0
     for plugin in plugins:
-        checks += await run_plugin(plugin, ctx)
+        resolved, result = await _run(plugin, ctx, TIMEOUT)
+        if metadata is not None:
+            metadata.append({"name": resolved.name, "source": resolved.source})
+        for check in result:
+            if check.id in seen:
+                check = _broken(resolved, f"результат с ID {check.id} уже получен")
+            if check.id == f"{_DIAGNOSTIC}000":
+                if not errors:
+                    first_error_at = len(checks)
+                errors.append(check)
+                continue
+            seen.add(check.id)
+            checks.append(check)
+    if errors:
+        diagnostic = errors[0]
+        if len(errors) > 1:
+            diagnostic = replace(
+                diagnostic,
+                title="Проверки плагинов не завершены",
+                details="\n".join(f"{e.title}: {e.details}" for e in errors),
+            )
+        checks.insert(first_error_at, diagnostic)
     return checks

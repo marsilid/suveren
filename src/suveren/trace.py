@@ -11,7 +11,8 @@ import re
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from urllib.parse import urlsplit
+
+from suveren.utils import split_url
 
 Sink = Callable[[str], None]
 
@@ -74,7 +75,18 @@ _SECRET_SEGMENT = re.compile(r"(?i)^bot\d+:|[=@:]|^[A-Za-z0-9_\-]{24,}$")
 
 def safe_url(url: str) -> str:
     """Host and path, without the query, the fragment, a user or a secret-looking part."""
-    parts = urlsplit(url)
+    parts = split_url(url)
+    if parts is None:
+        # A broken address still may hold a token in its query: show only what comes
+        # before, without a user or a secret-looking path segment.
+        head = url.split("?", 1)[0].split("#", 1)[0]
+        scheme, sep, rest = head.partition("://")
+        if not sep:
+            return "…"
+        authority, slash, path = rest.partition("/")
+        host = authority.rsplit("@", 1)[-1]
+        segments = ["…" if _SECRET_SEGMENT.search(s) else s for s in path.split("/")]
+        return f"{scheme}://{host}" + ("/" + "/".join(segments) if slash else "")
     host = parts.hostname or ""
     if parts.port:
         host += f":{parts.port}"

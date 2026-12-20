@@ -26,6 +26,7 @@ from typing import Any
 import httpx
 
 from suveren.checks import Check, Evidence, Status
+from suveren.net import BODY_LIMIT_REACHED, PACKED_HEADER
 
 TITLE = "Ключи и секреты в коде сайта"
 GROUP_WEB = "Безопасность сайта"
@@ -122,29 +123,109 @@ def inline_scripts(html: str) -> str:
     return "\n".join(m.group(1) for m in _INLINE.finditer(html))
 
 
+@dataclass(slots=True)
+class ScriptCoverage:
+    pages: int = 0  # nonempty HTML documents inspected for inline code
+    pages_missing: int = 0
+    inline: int = 0  # documents containing nonempty inline code
+    listed: int = 0  # distinct referenced, in-scope scripts
+    attempted: int = 0
+    read: int = 0  # fully inspected files
+    partial: int = 0  # hit the byte limit
+
+    @property
+    def sources(self) -> int:
+        return self.inline + self.read
+
+    @property
+    def incomplete(self) -> bool:
+        return self.pages_missing > 0 or self.read < self.listed
+
+    def summary(self) -> str:
+        return (
+            f"Страниц прочитано: {self.pages}; со встроенным кодом: {self.inline}. "
+            f"JS-файлов полностью прочитано: {self.read} из {self.listed}; "
+            f"частично: {self.partial}; недоступно: {self.attempted - self.read - self.partial}; "
+            f"не запрошено из-за лимита: {self.listed - self.attempted}."
+            + (f" Недоступно страниц: {self.pages_missing}." if self.pages_missing else "")
+        )
+
+    def to_dict(self) -> dict[str, int]:
+        return {
+            "pages_read": self.pages,
+            "pages_missing": self.pages_missing,
+            "pages_with_inline_code": self.inline,
+            "scripts_listed": self.listed,
+            "scripts_attempted": self.attempted,
+            "scripts_read": self.read,
+            "scripts_partial": self.partial,
+            "scripts_unavailable": self.attempted - self.read - self.partial,
+            "scripts_skipped": self.listed - self.attempted,
+        }
+
+
 async def scan_scripts(
     client: httpx.AsyncClient,
     urls: list[str],
     pages: list[tuple[str, str]],
     heads: dict[str, str] | None = None,
-) -> tuple[list[Leak], int]:
-    """Leaks in the site's own script files (``urls``) and in the scripts written into
-    its pages (``pages``: (where, html)). Returns the leaks and how many sources were
-    read. ``heads``, if given, receives the start of each file (for vulns.py: library
-    banners), so the files are downloaded once."""
+) -> tuple[list[Leak], ScriptCoverage]:
+    """Return findings together with their coverage; unread files are never clean negatives."""
+    coverage = ScriptCoverage()
     leaks: list[Leak] = []
     for where, html in pages:
-        leaks += find_leaks(inline_scripts(html), f"код страницы {where}")
+        if not html.strip():
+            coverage.pages_missing += 1
+            continue
+        coverage.pages += 1
+        code = inline_scripts(html)
+        if code.strip():
+            coverage.inline += 1
+            leaks += find_leaks(code, f"код страницы {where}")
+
+    urls = list(dict.fromkeys(urls))
+    coverage.listed = len(urls)
+    coverage.attempted = min(coverage.listed, MAX_SCRIPTS)
 
     async def one(url: str) -> list[Leak]:
         try:
-            resp = await client.get(url)
-        except httpx.HTTPError:
+            # Do not silently include the body of a different (redirected) resource.
+            async with client.stream("GET", url, follow_redirects=False) as resp:
+                mime = resp.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+                if (
+                    resp.status_code != 200
+                    or PACKED_HEADER in resp.headers
+                    or mime
+                    not in {
+                        "",
+                        "text/plain",
+                        "application/octet-stream",
+                        "application/javascript",
+                        "text/javascript",
+                        "application/x-javascript",
+                        "text/ecmascript",
+                        "application/ecmascript",
+                    }
+                ):
+                    return []
+                buf = bytearray()
+                async for chunk in resp.aiter_bytes(chunk_size=65536):
+                    buf.extend(chunk[: MAX_BYTES + 1 - len(buf)])
+                    if len(buf) > MAX_BYTES:
+                        break
+                partial = len(buf) > MAX_BYTES or bool(resp.extensions.get(BODY_LIMIT_REACHED))
+                text = buf[:MAX_BYTES].decode(
+                    resp.encoding or "utf-8", errors="replace" if partial else "strict"
+                )
+        except (httpx.HTTPError, httpx.InvalidURL, UnicodeDecodeError, LookupError):
             return []
-        if resp.status_code != 200:
+        if not text.strip() or text.lstrip().lower().startswith(("<!doctype html", "<html")):
             return []
+        if partial:
+            coverage.partial += 1
+        else:
+            coverage.read += 1
         short = re.sub(r"^https?://", "", url).split("?")[0]
-        text = resp.text[:MAX_BYTES]
         if heads is not None:
             heads[url] = text[:HEAD_CHARS]
         return find_leaks(text, short[:80])
@@ -154,12 +235,27 @@ async def scan_scripts(
     unique: dict[tuple[str, str], Leak] = {}
     for leak in leaks:
         unique.setdefault((leak.kind, leak.masked), leak)
-    return list(unique.values()), len(pages) + min(len(urls), MAX_SCRIPTS)
+    return list(unique.values()), coverage
 
 
-def leak_check(leaks: list[Leak], sources: int) -> Check:
-    check = _verdict(leaks, sources)
-    # The key as found, masked: enough to find it in the code, not to use it.
+def leak_check(leaks: list[Leak], reading: ScriptCoverage | int) -> Check:
+    # Plain source counts remain supported for pre-existing, fully-read fixture data.
+    coverage = reading if isinstance(reading, ScriptCoverage) else None
+    sources = reading.sources if isinstance(reading, ScriptCoverage) else reading
+    if not leaks and (not sources or (coverage is not None and coverage.incomplete)):
+        check = Check(
+            GROUP_WEB,
+            TITLE,
+            Status.UNKNOWN,
+            "В прочитанном коде признаков секретов не найдено."
+            if sources or (coverage and coverage.partial)
+            else "Нет доступного кода для заключения об отсутствии секретов.",
+            "Проверьте опубликованные файлы сборки у себя, включая недоступные при аудите.",
+        )
+    else:
+        check = _verdict(leaks, sources)
+    if coverage is not None:
+        check.details += " " + coverage.summary()
     check.evidence = [Evidence("html", f"{x.kind} в {x.where}", x.masked) for x in leaks[:10]]
     return check
 

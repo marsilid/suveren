@@ -16,6 +16,7 @@ from suveren import __version__
 from suveren.catalog import BY_ID
 from suveren.checks import Check, Status
 from suveren.models import Finding, Report, Severity, grade_for
+from suveren.privacy import redact_reference
 
 SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
 HOME = "https://github.com/marsilid/suveren"
@@ -53,7 +54,10 @@ def _finding_rule(f: Finding) -> dict[str, Any]:
 def to_sarif(report: Report) -> dict[str, Any]:
     from suveren.advice import incomplete, overall_score  # advice reads the report
 
-    url = report.facts.get("final_url") or f"https://{report.target}/"
+    report = report.for_export()
+    url = redact_reference(
+        report.facts.get("final_url") or f"https://{report.target}/", origin_only=True
+    )
     location = [{"physicalLocation": {"artifactLocation": {"uri": url}}}]
     rules: dict[str, dict[str, Any]] = {}
     results: list[dict[str, Any]] = []

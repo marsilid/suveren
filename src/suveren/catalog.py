@@ -49,6 +49,11 @@ class CheckSpec:
     pattern: bool = False
 
     @property
+    def diagnostic(self) -> bool:
+        """A module failure marker, not a check that should normally produce a result."""
+        return self.id.endswith("-000")
+
+    @property
     def site(self) -> str:
         """What the check does to the site: a key of SITE_ACTIONS."""
         return LABELS.get(self.id, MODULE_LABELS[self.module])[0]
@@ -83,25 +88,25 @@ CATALOG: tuple[CheckSpec, ...] = (
     _spec("SUV-PD-004", PD, "Отдельное согласие на обработку", "compliance", "pd law forms",
           "Оформлено ли согласие отдельно от оферты и других документов (с 01.09.2025)."),
     _spec("SUV-PD-005", PD, "Уведомление о cookies", "compliance", "pd law cookies",
-          "Есть ли уведомление о cookies при метрических и рекламных сервисах."),
+          "Есть ли в разметке признаки уведомления о cookies. Его видимость не проверяется."),
     _spec("SUV-PD-006", PD, "Трансграничная передача данных", "compliance", "pd law foreign",
-          "Получают ли данные посетителей иностранные сервисы."),
+          "Признаки подключения иностранных сервисов; передача данных не подтверждается."),
     _spec("SUV-PD-007", PD, "Хранение данных в России", "compliance", "pd law foreign",
           "Находится ли сервер сайта в России: по базе расположения серверов DB-IP и по "
           "владельцу сети; если они расходятся — «внимание», а не нарушение "
           "(152-ФЗ, ст. 18 ч. 5)."),
     _spec("SUV-PD-008", PD, "Защищённое соединение", "compliance", "pd law tls",
-          "Работает ли сайт по HTTPS."),
+          "Защищена ли проверенная страница и какие адреса указаны для отправки форм."),
     _spec("SUV-PD-009", PD, "Реестр операторов персональных данных", "compliance", "pd law",
           "Есть ли компания с сайта в реестре операторов персональных данных РКН."),
     _spec("SUV-PD-010", PD, "Куда уходят данные посетителя", "compliance", "pd law foreign",
-          "В какие страны и каким сервисам браузер посетителя передаёт IP и cookies."),
+          "Адреса в коде и запросы, начатые браузером. Состав данных не проверяется."),
     _spec("SUV-PD-011", PD, "Политика и реальность", "compliance", "pd law",
           "Сходится ли политика с сайтом: оператор и сайт, данные из форм, cookies, третьи лица, "
           "страны."),
-    _spec("SUV-PD-013", PD, "Отказ от cookies: слушаются ли его счётчики", "compliance",
-          "pd law cookies browser", "Только с --browser: получают ли счётчики данные до действия "
-          "посетителя и после нажатия «Отклонить» в баннере cookies."),
+    _spec("SUV-PD-013", PD, "Запросы к счётчикам до выбора в cookie-баннере", "compliance",
+          "pd law cookies browser", "Только с --browser: замечены ли запросы к счётчикам до "
+          "действия посетителя. Браузер не нажимает кнопки и не проверяет отказ."),
     _spec("SUV-PD-012", PD, "Данные из форм до отправки", "formleaks", "pd law forms browser",
           "Эксперимент в браузере: уходят ли имя, телефон, почта, пароль сторонним сервисам "
           "до отправки формы."),
@@ -235,7 +240,7 @@ CATALOG: tuple[CheckSpec, ...] = (
     _spec("SUV-OWN-002", OWN, "TLS подробно: ключ и слабые шифры", "ownsite", "own tls",
           "Ключ и подпись сертификата, соглашается ли сервер на 3DES и RC4."),
     _spec("SUV-OWN-003", OWN, "Почтовые серверы: STARTTLS и DANE", "ownsite", "own mail tls",
-          "Предлагают ли MX-серверы STARTTLS (порт 25), есть ли записи DANE (TLSA)."),
+          "Не выполняется: подтверждение веб-сайта не авторизует прямую проверку MX-серверов."),
     # --- company (`suveren company`) ----------------------------------------------------
     _spec("SUV-CO-001", COMPANY, "ЕГРЮЛ / ЕГРИП", "company", "company egrul",
           "Статус организации в ЕГРЮЛ/ЕГРИП: действует или ликвидирована."),
@@ -295,6 +300,8 @@ def select(expr: str) -> set[str]:
                 "(список: suveren checks)"
             )
         chosen |= hits
+    if not chosen:
+        raise SelectionError("--checks: пустой список проверок")
     return chosen
 
 
@@ -308,8 +315,12 @@ REQUIRES = {
 }
 
 
+def required_modules(check_id: str) -> set[str]:
+    return REQUIRES.get(check_id, {BY_ID[check_id].module})
+
+
 def modules_for(ids: set[str]) -> set[str]:
-    return {m for i in ids for m in REQUIRES.get(i, {BY_ID[i].module})}
+    return {m for i in ids for m in required_modules(i)}
 
 
 # Two labels on every check (roadmap 1.1.2, item 3), so a reader knows before running it
@@ -331,7 +342,7 @@ SITE_ACTIONS = {
     ),
     "input": (
         "вводит данные",
-        "печатает тестовые значения в формы сайта и не отправляет их",
+        "заполняет поля тестовыми значениями на подтверждённом HTTPS-адресе, не отправляя форму",
     ),
 }
 RUNNER_RISKS = {
@@ -360,7 +371,7 @@ MODULE_LABELS = {
     "subdomains": ("none", "none"),  # CT logs
     "cutoff": ("look", "ip"),
     "formleaks": ("input", "js"),
-    "ownsite": ("probe", "ip"),  # service files, weak ciphers, SMTP on port 25
+    "ownsite": ("probe", "ip"),  # service files and TLS at the confirmed HTTPS origin
     "company": ("none", "none"),  # ЕГРЮЛ, RKN register, sanctions lists
 }
 LABELS = {
@@ -368,7 +379,8 @@ LABELS = {
     "SUV-MAIL-005": ("look", "ip"),  # fetches https://mta-sts.<domain>/.well-known/...
     "SUV-WEB-008": ("probe", "ip"),  # handshakes with TLS 1.0 and 1.1 on purpose
     "SUV-WEB-011": ("look", "js"),  # only with --browser
-    "SUV-PD-013": ("look", "js"),  # only with --browser; presses the banner's "reject"
+    "SUV-PD-013": ("look", "js"),  # only with --browser; no page interaction
+    "SUV-OWN-003": ("none", "none"),  # placeholder: no authorization for mail operations
     "SUV-WEB-012": ("none", "none"),  # CAA records, DNS only
     "SUV-WEB-013": ("none", "none"),  # DS and DNSKEY records, DNS only
     "SUV-SUB-000": ("probe", "ip"),

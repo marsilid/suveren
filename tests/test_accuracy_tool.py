@@ -45,7 +45,7 @@ def test_compare_counts_and_names_misses(tmp_path):
     assert (row.tp, row.fn, row.fp, row.tn, row.missing) == (1, 1, 1, 1, 1)
     assert row.misses == ["c.ru: ждали fail, получили ok", "d.ru: ждали ok, получили fail"]
     table = acc.markdown(rows)
-    assert "| SUV-WEB-005 | 1 | 1 | 1 | 1 | 1 | 50% (9–91%) | 50% (9–91%) |" in table
+    assert "| SUV-WEB-005 | 1 | 1 | 1 | 1 | 1 | 0 | 0 | 4/5 | 50% (9–91%) | 50% (9–91%) |" in table
     assert acc.main([str(labels), str(reports), "--markdown"]) == 0
 
 
@@ -100,3 +100,20 @@ def test_mismatches_quote_what_the_report_said(tmp_path):
     alarms, missed = text.split("## Пропущенные проблемы")
     assert "**a.ru**" in alarms and "разметка ok, Suveren warn" in alarms and "> HSTS нет" in alarms
     assert "**b.ru**" in missed and "> HSTS есть" in missed and "c.ru" not in text
+
+
+def test_unknown_reference_and_no_verdict_do_not_count_as_correct_or_false_positive():
+    cid = "SUV-WEB-005"
+    labels = [
+        acc.Label("a.test", cid, "ok"),
+        acc.Label("b.test", cid, "unknown"),
+        acc.Label("c.test", cid, "warn"),
+        acc.Label("d.test", cid, "ok"),
+    ]
+    reports = {"a.test": {cid: "unknown"}, "b.test": {cid: "warn"}, "d.test": {cid: "ok"}}
+    row = acc.compare(labels, reports)[cid]
+    assert (row.judged, row.tn, row.fp, row.fn) == (1, 1, 0, 0)
+    assert (row.undecided, row.missing, row.unknown_reference) == (1, 1, 1)
+    text = acc.mismatches(labels, reports, {})
+    assert "нет уверенного результата" in text and "a.test" in text and "c.test" in text
+    assert "Ложные тревоги" not in text and "b.test" not in text

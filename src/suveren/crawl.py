@@ -9,12 +9,15 @@ from __future__ import annotations
 
 import asyncio
 import re
+from collections import Counter
 from dataclasses import dataclass, field
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import urlunsplit
 
 import httpx
 
+from suveren.net import BODY_LIMIT_REACHED, PACKED_HEADER
 from suveren.page import Page
+from suveren.utils import join_url, split_url
 
 DEFAULT_PAGES = 6
 MAX_HTML_CHARS = 2_000_000
@@ -52,10 +55,13 @@ class FetchedPage:
     html: str
     loaded_urls: list[str] = field(default_factory=list)
 
+    # Every observed resource initiator, local to this page (never exported).
+    resource_loaders: dict[str, set[str]] = field(default_factory=dict)
+
     @property
     def path(self) -> str:
-        parts = urlsplit(self.url)
-        return parts.path or "/"
+        parts = split_url(self.url)
+        return (parts.path if parts is not None else "") or "/"
 
 
 def _bare(host: str) -> str:
@@ -63,8 +69,27 @@ def _bare(host: str) -> str:
     return host.removeprefix("www.")
 
 
+def same_page_site(base: str, url: str) -> bool:
+    """The same web site/port, allowing its www alias and a standard HTTP→HTTPS upgrade."""
+    a, b = split_url(base), split_url(url)
+    if a is None or b is None or not a.hostname or not b.hostname:
+        return False
+    if a.scheme not in ("http", "https") or b.scheme not in ("http", "https"):
+        return False
+    if b.username is not None or b.password is not None or _bare(a.hostname) != _bare(b.hostname):
+        return False
+    default = {"http": 80, "https": 443}
+    source = a.port if a.port is not None else default[a.scheme]
+    landed = b.port if b.port is not None else default[b.scheme]
+    if a.scheme == b.scheme:
+        return source == landed
+    return (a.scheme, source, b.scheme, landed) == ("http", 80, "https", 443)
+
+
 def _normalize(url: str) -> str:
-    parts = urlsplit(url)
+    parts = split_url(url)
+    if parts is None:
+        return url
     path = parts.path or "/"
     if path != "/" and path.endswith("/"):
         path = path[:-1]
@@ -77,18 +102,19 @@ def pick_links(page: Page, base: str, limit: int, skip: set[str] | None = None) 
         return []
     # Subdomains are often separate sites (kids.example.ru, shop.example.ru): stay on
     # the same host, treating www. as the same.
-    site = _bare(urlsplit(base).hostname or "")
     seen = {_normalize(base), *(_normalize(u) for u in (skip or set()))}
     scored: list[tuple[int, int, str]] = []
     for order, link in enumerate(page.links):
         href = link.href.strip()
         if not href or href.startswith(("#", "javascript:", "mailto:", "tel:", "data:")):
             continue
-        url = urljoin(base, href)
-        parts = urlsplit(url)
-        if parts.scheme not in ("http", "https") or not parts.hostname:
+        url = join_url(base, href)
+        if url is None:
             continue
-        if _bare(parts.hostname) != site:
+        parts = split_url(url)
+        if parts is None or parts.scheme not in ("http", "https") or not parts.hostname:
+            continue
+        if not same_page_site(base, url):
             continue
         if _SKIP_EXT.search(parts.path) or _SKIP_PATH.search(parts.path):
             continue
@@ -118,7 +144,10 @@ def pick_links(page: Page, base: str, limit: int, skip: set[str] | None = None) 
 
 def _kind(url: str) -> tuple[str, int]:
     """/users/maxiseo/portfolio and /users/me2w/portfolio are one kind of page."""
-    segments = urlsplit(url).path.strip("/").split("/")
+    parts = split_url(url)
+    if parts is None:
+        return "", 0
+    segments = parts.path.strip("/").split("/")
     return segments[0], len(segments)
 
 
@@ -132,20 +161,43 @@ async def get_once_more(client: httpx.AsyncClient, url: str) -> httpx.Response:
 
 
 async def fetch_pages(
-    client: httpx.AsyncClient, urls: list[str], *, concurrency: int = 4
+    client: httpx.AsyncClient,
+    urls: list[str],
+    *,
+    concurrency: int = 4,
+    skipped: Counter[str] | None = None,
 ) -> list[FetchedPage]:
     """Fetch pages over plain HTTP; failures and non-HTML responses are dropped."""
     semaphore = asyncio.Semaphore(concurrency)
+
+    def reject(reason: str) -> None:
+        if skipped is not None:
+            skipped[reason] += 1
 
     async def one(url: str) -> FetchedPage | None:
         async with semaphore:
             try:
                 resp = await get_once_more(client, url)
-            except httpx.HTTPError:
+            except (httpx.HTTPError, httpx.InvalidURL):
+                reject("unreadable")
                 return None
-        if "html" not in resp.headers.get("content-type", "html"):
+        if not same_page_site(url, str(resp.url)):
+            reject("external")
             return None
-        return FetchedPage(str(resp.url), resp.status_code, resp.text[:MAX_HTML_CHARS])
+        if resp.extensions.get(BODY_LIMIT_REACHED):
+            reject("truncated")
+            return None
+        if (
+            PACKED_HEADER in resp.headers
+            or "html" not in resp.headers.get("content-type", "html").lower()
+        ):
+            reject("unreadable")
+            return None
+        html = resp.text
+        if len(html) > MAX_HTML_CHARS:
+            reject("truncated")
+            return None
+        return FetchedPage(str(resp.url), resp.status_code, html)
 
     results = await asyncio.gather(*(one(u) for u in urls))
     return [r for r in results if r is not None]
@@ -174,49 +226,46 @@ def _absolute(origin: str, url: str) -> str | None:
     lone surrogates): fuzzing found that one such line in robots.txt crashed the scan."""
     try:
         url.encode("utf-8")
-        full = urljoin(origin + "/", url)
-        parts = urlsplit(full)
-        parts.hostname  # noqa: B018  (validates the brackets of an IPv6 host)
-    except (ValueError, UnicodeError):
+    except UnicodeError:
+        return None
+    full = join_url(origin + "/", url)
+    if full is None:
+        return None
+    parts = split_url(full)
+    if parts is None:
         return None
     return full if parts.scheme in ("http", "https") and parts.netloc else None
-
-
-def _host(url: str) -> str:
-    try:
-        return _bare(urlsplit(url).hostname or "")
-    except ValueError:
-        return ""
 
 
 async def sitemap_urls(client: httpx.AsyncClient, base: str) -> list[str]:
     """Page URLs from the site's sitemap: the one robots.txt names, else /sitemap.xml;
     an index is followed one level. Compressed (.gz) sitemaps are skipped."""
-    parts = urlsplit(base)
+    parts = split_url(base)
+    if parts is None:
+        return []
     origin = f"{parts.scheme}://{parts.netloc}"
     queue: list[str] = []
     try:
         robots = await client.get(f"{origin}/robots.txt")
-        if robots.status_code == 200:
+        if robots.status_code == 200 and same_page_site(base, str(robots.url)):
             queue = _ROBOTS_SITEMAP.findall(robots.text[:200_000])
     except httpx.HTTPError:
         pass
     queue = queue or [f"{origin}/sitemap.xml"]
     pages: list[str] = []
     fetched = 0
-    site = _bare(parts.hostname or "")
     while queue and fetched < _MAX_SITEMAPS:
         url = _absolute(origin, queue.pop(0))
         # robots.txt and a sitemap index are the site's words: they may not send the
         # scanner to another host.
-        if url is None or url.lower().endswith(".gz") or _host(url) != site:
+        if url is None or url.lower().endswith(".gz") or not same_page_site(base, url):
             continue
         fetched += 1
         try:
             resp = await client.get(url)
         except (httpx.HTTPError, httpx.InvalidURL):
             continue
-        if resp.status_code != 200:
+        if resp.status_code != 200 or not same_page_site(base, str(resp.url)):
             continue
         text = resp.text[:_MAX_SITEMAP_BYTES]
         locs = [loc.replace("&amp;", "&") for loc in _LOC.findall(text)]
@@ -231,15 +280,13 @@ def pick_from_sitemap(
     urls: list[str], base: str, skip: set[str], limit: int = SITEMAP_PAGES
 ) -> list[str]:
     """Form pages (contacts, order, cart, callback) the home page doesn't link to."""
-    site = _bare(urlsplit(base).hostname or "")
     seen = {_normalize(base), *(_normalize(u) for u in skip)}
     scored: list[tuple[int, int, str]] = []
     for url in urls:
-        try:
-            parts = urlsplit(url)
-        except ValueError:  # "http://[::1" in a sitemap: not a page
+        parts = split_url(url)
+        if parts is None or parts.scheme not in ("http", "https"):
             continue
-        if parts.scheme not in ("http", "https") or _bare(parts.hostname or "") != site:
+        if not same_page_site(base, url):
             continue
         if _SKIP_EXT.search(parts.path) or _SKIP_PATH.search(parts.path):
             continue

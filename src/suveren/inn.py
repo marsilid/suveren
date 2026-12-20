@@ -20,7 +20,7 @@ def _weighted(digits: str, weights: tuple[int, ...]) -> int:
 
 
 def is_valid_inn(value: str) -> bool:
-    if not value.isdigit():
+    if not value.isascii() or not value.isdecimal() or not value.strip("0"):
         return False
     if len(value) == 10:
         return _weighted(value, (2, 4, 10, 3, 5, 9, 4, 6, 8)) == int(value[9])
@@ -32,7 +32,7 @@ def is_valid_inn(value: str) -> bool:
 
 
 def is_valid_ogrn(value: str) -> bool:
-    if not value.isdigit():
+    if not value.isascii() or not value.isdecimal() or not value.strip("0"):
         return False
     if len(value) == 13:
         return int(value[:12]) % 11 % 10 == int(value[12])

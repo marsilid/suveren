@@ -87,7 +87,8 @@ def test_company_from_a_domain(offline, tmp_path):
 
     assert where("SUV-CO-001")[0].startswith("ЕГРЮЛ (egrul.nalog.ru), запрос от ")
     assert where("SUV-CO-006")[0].startswith("Реестр операторов ПДн Роскомнадзора")
-    assert checks["SUV-CO-008"]["status"] == "ok"
+    # The synthetic list contains people only: it can't clear the organisation's IDs.
+    assert checks["SUV-CO-008"]["status"] == "unknown"
     assert where("SUV-CO-008")[0].startswith("Перечень террористов и экстремистов")
     assert any("пока не проверяет" in n for n in data["notes"])
     assert "США (OFAC SDN), выгрузка от 30.10.2026" in where("SUV-CO-003")

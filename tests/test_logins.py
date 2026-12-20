@@ -228,7 +228,7 @@ def test_sign_in_redirected_to_another_company_is_not_the_sites():
             return await run_compliance(client, BASE, home, [])
 
     check = next(c for c in asyncio.run(go()) if c.group == GROUP_LAWS)
-    assert check.status is Status.OK
+    assert check.status is Status.UNKNOWN
     assert "внешний сервис sso.example.com" in check.details
 
 
@@ -245,8 +245,8 @@ def test_button_text_alone_warns_and_with_script_fails():
 
 def test_sign_in_page_drawn_by_scripts_is_named():
     check = login_check([], ["главная", "/login"], shell="/login")
-    assert check.status is Status.OK
-    assert "/login собирается скриптами" in check.details and "--browser" in check.details
+    assert check.status is Status.UNKNOWN
+    assert "/login собирается скриптами" in check.details and "--browser" in check.recommendation
 
 
 def test_login_page_url_drops_return_and_tracking_parameters():

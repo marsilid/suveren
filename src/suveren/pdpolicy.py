@@ -22,12 +22,12 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from urllib.parse import urljoin
 
 from suveren.checks import GROUP_152, Check, Status
+from suveren.crawl import same_page_site
 from suveren.inn import drop_third_party, find_inns
 from suveren.page import Form, Link
-from suveren.utils import registrable_domain
+from suveren.utils import join_url, registrable_domain
 
 RKN_RECOMMENDATIONS = "https://www.garant.ru/products/ipo/prime/doc/71634598/"
 
@@ -167,8 +167,8 @@ def policy_content(text: str, foreign: bool, scripted: bool = True) -> Check:
             GROUP_152,
             "Содержание политики",
             Status.OK,
-            "В политике есть все разделы из рекомендаций Роскомнадзора: цели, основания, "
-            "данные, сроки, уничтожение, права субъекта, меры защиты.",
+            "Найдены ключевые слова для всех искомых тем: цели, основания, данные, сроки, "
+            "уничтожение, права субъекта, меры защиты. Полнота разделов не проверялась.",
         )
     total = len(POLICY_SECTIONS) + (1 if foreign else 0)
     note = (
@@ -321,7 +321,7 @@ def consent_doc_link(links: list[Link]) -> Link | None:
 
 
 def consent_check(findings: list[ConsentFinding], separate: str | None, forms: int) -> Check | None:
-    """``separate`` is the URL of a separate consent document; ``forms`` is how many
+    """``separate`` is a candidate URL for a separate consent document; ``forms`` is how many
     forms with personal data were found. None when there is nothing to say."""
     fix = (
         "С 1 сентября 2025 года согласие на обработку персональных данных оформляется "
@@ -349,8 +349,10 @@ def consent_check(findings: list[ConsentFinding], separate: str | None, forms: i
         return Check(
             GROUP_152,
             CONSENT_TITLE,
-            Status.OK,
-            "Текст согласия на обработку персональных данных опубликован отдельным документом.",
+            Status.UNKNOWN,
+            "Найдена ссылка на возможный отдельный текст согласия. Доступность "
+            "и содержание документа не проверялись.",
+            "Убедитесь, что ссылка открывает отдельный текст согласия для этой формы.",
             link=separate,
         )
     if forms:
@@ -415,9 +417,9 @@ _COOKIE_WORDS = re.compile(
 )
 # "Настоящая политика применяется к сайту other-shop.ru": the site a policy is about.
 _SITE_REF = re.compile(
-    r"(?:сайт\w*|ресурс\w*|портал\w*|доменн\w*\s+им\w*|адрес\w*\s+в\s+сети)"
+    r"(?:сайт\w*|ресурс\w*|портал\w*|доменн\w*\s+им\w*|адрес\w*\s+в\s+сети|web\s*site|site)"
     r"[\s:«\"“(]*(?:https?://)?(?:www\.)?"
-    r"((?:[a-z0-9-]+\.)+(?:ru|su|com|net|org|online|site|store|shop|pro|info|biz|io|app))(?![\w.-])"
+    r"((?:[a-zа-яё0-9-]+\.)+(?:[a-zа-яё]{2,63}|xn--[a-z0-9-]+))(?![\w-]|\.[\w-])"
 )
 # Sites a policy names for reasons of its own: the law, the regulator, big services.
 _REFERENCE_SITES = frozenset(
@@ -426,35 +428,69 @@ _REFERENCE_SITES = frozenset(
 )  # fmt: skip
 
 
+# A passing mention (e.g. where to complain) does not say whom a policy covers.
+_SCOPE_WORDS = re.compile(
+    r"(?:политик\w*|документ\w*|policy)\b[^!?;]{0,80}"
+    r"(?:применя\w*|распространя\w*|действу\w*|относи\w*|applies|covers)"
+)
+
+
 _COOKIE_DOC = re.compile(r"cookie|куки", re.IGNORECASE)
 
 
 def cookie_doc_link(links: list[Link], base: str, policy: str | None) -> bool:
-    """The site links a document about cookies ("Политика использования файлов cookie")
-    other than the policy itself: a banner's "подробнее о cookie" often leads to it."""
+    """An on-site link to a separate cookie document; a widget's link does not count."""
     policy = (policy or "").split("#", 1)[0].rstrip("/")
     for link in links:
         if _COOKIE_DOC.search(f"{link.text} {link.href}") and len(link.text) < 80:
-            target = urljoin(base, link.href.strip()).split("#", 1)[0].rstrip("/")
-            if target != policy and not link.href.startswith(("#", "javascript:")):
+            if link.href.startswith(("#", "javascript:")):
+                continue
+            joined = join_url(base, link.href.strip())
+            if joined is None or not same_page_site(base, joined):
+                continue
+            target = joined.split("#", 1)[0].rstrip("/")
+            if target != policy:
                 return True
     return False
 
 
+def _policy_domains(text: str) -> set[str]:
+    return {registrable_domain(m.group(1)) for m in _SITE_REF.finditer(_norm(text))}
+
+
+def _host_key(value: str) -> str:
+    host = value.casefold().rstrip(".").removeprefix("www.")
+    try:
+        return host.encode("idna").decode("ascii")
+    except UnicodeError:
+        return host
+
+
+def policy_identifies_site(text: str, hosts: set[str], site_inn: str | None) -> bool:
+    """Evidence about the subject of an externally hosted policy, not its URL."""
+    low = text.casefold()
+    scope = set()
+    for ref in _SITE_REF.finditer(low):
+        # Limit the prefix to this clause, not the preceding sentence's declaration.
+        prefix = re.split(r"[.!?;]\s+", low[max(0, ref.start() - 150) : ref.start()])[-1]
+        if _SCOPE_WORDS.search(prefix):
+            scope.add(_host_key(ref.group(1)))
+    if scope:
+        return bool({_host_key(h) for h in hosts} & scope)
+    if not site_inn or site_inn not in drop_third_party(find_inns(text), hosts):
+        return False
+    # A payment partner or a generic contact list is not the operator declaration.
+    return bool(re.search(rf"оператор\w*[^.;]{{0,150}}?\bинн\s*[:№]?\s*{site_inn}\b", _norm(text)))
+
+
 def foreign_site_refs(text: str, own: set[str]) -> list[str]:
-    """Other sites the policy says it applies to, when it never names this one: a
-    policy copied from another site (``own``: this site's registrable domains)."""
-    low = _norm(text)
-    if any(domain in low for domain in own):
+    """Other sites the policy names as its subject, unless this site is also named."""
+    refs = _policy_domains(text)
+    if refs & own:
         return []
-    found = []
-    for m in _SITE_REF.finditer(low):
-        domain = registrable_domain(m.group(1))
-        if domain in own or domain in _REFERENCE_SITES or m.group(1).endswith(".gov.ru"):
-            continue
-        if domain not in found:
-            found.append(domain)
-    return found
+    return sorted(
+        d for d in refs if d not in _REFERENCE_SITES and not d.endswith(".gov.ru") and d != "gov.ru"
+    )
 
 
 def policy_reality(
@@ -473,18 +509,26 @@ def policy_reality(
     what the site does that the policy does not mention.
 
     ``third``: services that receive visitor data (analytics, ads, chats, widgets);
-    ``foreign``: those of them abroad; ``tracking``: analytics and ads, which set cookies;
+    ``foreign``: those of them abroad; ``tracking``: analytics/ad signatures (not cookie events);
     ``collected``: what the forms ask for (DATA_WORDS keys); ``site_inn``: the ИНН from
     the site's own pages, not from the policy; ``own``: the site's registrable domains;
     ``cookie_doc``: the site links a cookie policy of its own, so this one may be silent.
     """
     found = []
     if third and (quote := _claim(text, _NO_THIRD)):
-        found.append(f"Политика: «{quote}» — а данные посетителей получают {', '.join(third)}.")
+        found.append(
+            f"Политика: «{quote}» — по наблюдениям возможны обращения к {', '.join(third)}."
+        )
     if foreign and (quote := _claim(text, _NO_CROSS_BORDER)):
         found.append(f"Политика: «{quote}» — а на сайте иностранные сервисы: {', '.join(foreign)}.")
+    # No cookie-storage observation is supplied here. A tag can be disabled or
+    # configured for cookieless operation; its presence cannot refute this claim.
+    cookie_note = ""
     if tracking and (quote := _claim(text, _NO_COOKIES)):
-        found.append(f"Политика: «{quote}» — а cookies ставят {', '.join(tracking)}.")
+        cookie_note = (
+            f"Политика: «{quote}». Есть признаки {', '.join(tracking)}, "
+            "но установка cookies не проверялась."
+        )
     low = _norm(text)
     # The operator: a policy copied from another company or another site.
     policy_inns = drop_third_party(find_inns(text, first=True), own or set())
@@ -513,18 +557,29 @@ def policy_reality(
             f"Формы сайта собирают данные, которых нет в перечне политики: {', '.join(unnamed)}."
         )
     silent = not _COOKIE_WORDS.search(low) and not cookie_doc
-    if tracking and silent and not any("cookies ставят" in x for x in found):
+    if tracking and silent and not cookie_note:
         found.append(
-            f"На сайте {', '.join(tracking)}: они ставят cookies и собирают данные о посещениях, "
-            "а в политике о cookies и веб-аналитике ничего нет."
+            f"В коде есть признаки {', '.join(tracking)}, а в политике о cookies и веб-аналитике "
+            "ничего нет. "
+            "Установка cookies не проверялась."
         )
+    if cookie_note and not found:
+        return Check(
+            GROUP_152,
+            REALITY_TITLE,
+            Status.UNKNOWN,
+            cookie_note,
+            "Сверьте заявление с фактическим состоянием cookies в браузере.",
+        )
+    if cookie_note:
+        found.append(cookie_note)
     if not found:
         return Check(
             GROUP_152,
             REALITY_TITLE,
             Status.OK,
-            "Политика не расходится с тем, что видно на сайте: оператор, данные из форм, "
-            "cookies и сервисы не противоречат ей.",
+            "Автоматическое сравнение не выявило явных расхождений в просмотренных страницах. "
+            "Действительные получатели и обработка данных не проверялись.",
         )
     return Check(
         GROUP_152,
